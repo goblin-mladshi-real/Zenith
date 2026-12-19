@@ -1,16 +1,15 @@
 #!/bin/sh
 # selfhost_build.sh — полная самосборка Zenith через bootstrap-компилятор.
 #
-#   stage0 = build/linux/zenith           (C++, bootstrap — только для stage1)
-#   stage1 = stage0 собирает src/main.z   (Z-драйвер + Z-кодоген, `use codegen`)
+#   stage0 = build/linux/zenith           (чисто-Z bootstrap: make -f Makefile.linux)
+#   stage1 = stage0 собирает src/main.z
 #   stage2 = stage1 собирает src/main.z
 #   stage3 = stage2 собирает src/main.z
 #
-# Главная проверка — побайтовое равенство stage1 == stage2 == stage3: значит
-# компилятор, написанный на Zenith, собирает сам себя и результат не «плывёт».
-# C++ участвует только на stage0 (bootstrap); начиная со stage1 весь код
-# генерирует Z-бэкенд (src/cg_*.z), то есть «все файлы Zenith — через
-# bootstrap, без использования плюсовского».
+# Главная проверка — побайтовое равенство stage2 == stage3: значит компилятор,
+# написанный на Zenith, собирает сам себя и результат не «плывёт». stage1
+# может отличаться от stage2, если stage0 — предыдущая версия компилятора
+# (например, bootstrap из tools/zenith_seed.xz). C++ в сборке не участвует.
 #
 # Логика повторяет install_zenith.sh (bootstrap + флаги -3s -3r -3d), но
 # ничего не ставит в систему и не требует sudo.
@@ -18,7 +17,7 @@
 # Использование:
 #   ./selfhost_build.sh                 # stage1..stage3 + побайтовая сверка
 #   ./selfhost_build.sh --stages 2      # только stage1..stage2
-#   ./selfhost_build.sh --obj           # дополнительно main.z -> .o (bootstrap)
+#   ./selfhost_build.sh --obj           # дополнительно main.z -> .o
 #   ./selfhost_build.sh --smoke         # смоук: собрать и запустить прогу
 set -e
 
@@ -45,9 +44,13 @@ while [ $# -gt 0 ]; do
 done
 
 if [ ! -x "$BOOT" ]; then
-    echo "selfhost_build: bootstrap-компилятор $BOOT не найден." >&2
-    echo "selfhost_build: соберите его: make -f Makefile.linux" >&2
-    exit 1
+    if command -v zenith >/dev/null 2>&1; then
+        BOOT="$(command -v zenith)"
+    else
+        echo "selfhost_build: bootstrap-компилятор $BOOT не найден." >&2
+        echo "selfhost_build: соберите его: make -f Makefile.linux" >&2
+        exit 1
+    fi
 fi
 if [ ! -f "$MAIN" ]; then
     echo "selfhost_build: исходник $MAIN не найден." >&2
@@ -89,11 +92,11 @@ while [ "$i" -le "$STAGES" ]; do
         if cmp -s "$PREV_ELF" "$BASE.elf"; then
             echo "selfhost_build: stage$((i-1)) == stage$i (побайтово)"
         elif [ "$i" -eq 2 ]; then
-            # stage1 собран C++-кодогеном (bootstrap), stage2 — уже Z-овским.
-            # Расхождение здесь — не ошибка самосборки, а разница двух
-            # кодогенов (Z-бэкенд — незаконченный порт), поэтому это лишь
-            # сообщение. Критерий самосборки — stage2 == stage3 (ниже).
-            echo "selfhost_build: stage1 != stage2 (разные кодогены: C++ vs Z) — это ожидаемо"
+            # stage1 собран предыдущей версией компилятора (bootstrap),
+            # stage2 — уже свежесобранной. Расхождение здесь — не ошибка
+            # самосборки, а разница двух версий компилятора. Критерий
+            # самосборки — stage2 == stage3 (ниже).
+            echo "selfhost_build: stage1 != stage2 (stage0 — предыдущая версия) — это ожидаемо"
             echo "  stage1: $(sha256sum "$PREV_ELF" | cut -c1-16)  $(stat -c%s "$PREV_ELF") байт"
             echo "  stage2: $(sha256sum "$BASE.elf" | cut -c1-16)  $(stat -c%s "$BASE.elf") байт"
         else
@@ -109,10 +112,9 @@ while [ "$i" -le "$STAGES" ]; do
 done
 
 if [ "$WANT_OBJ" = "1" ]; then
-    # Relocatable-объект драйвера: тот же путь, что у build/linux/main_z.o
-    # в Makefile.linux (bootstrap компилирует main.z в .o).
+    # Relocatable-объект драйвера (--obj) для проверки или внешней линковки.
     OBJ="$OUT/main_z"
-    echo "selfhost_build: main.z -> $OBJ.o (bootstrap) ..."
+    echo "selfhost_build: main.z -> $OBJ.o ..."
     if ! "$BOOT" "$MAIN" --obj -o "$OBJ" > "$OBJ.log" 2>&1; then
         echo "selfhost_build: --obj не удался:" >&2
         tail -40 "$OBJ.log" >&2

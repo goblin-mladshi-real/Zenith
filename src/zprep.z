@@ -395,11 +395,11 @@ end
 
 # ---- include "file.z" (main.cpp:144-191) ----
 
-var zpIncStack: [32]int
+var zpIncStack: [256]int
 var zpIncStackN: int = 0
 
 func zpIncPush(p: int)
-    if zpIncStackN < 32
+    if zpIncStackN < 256
         zpIncStack[zpIncStackN] = p
         zpIncStackN = zpIncStackN + 1
     end
@@ -411,9 +411,24 @@ func zpIncPop()
     end
 end
 
+# Затравка корневого файла: он уже «включён», поэтому include/use самого
+# главного файла (и обратная ссылка на него из модуля) — no-op, а не цикл.
+func zRootSeed(filePath: int)
+    var cn: int = zpCanon(filePath)
+    var nn: int = zpNormalize(filePath)
+    if zpSetHas(cn, zLen(cn)) == 0
+        zpSetAdd(cn, zLen(cn))
+    end
+    if zpSetHas(nn, zLen(nn)) == 0
+        zpSetAdd(nn, zLen(nn))
+    end
+    zpIncStackN = 0
+    zpIncPush(cn)
+end
+
 func zPreprocessIncludes(p: int, n: int, dir: int, depth: int)
-    if depth > 16
-        zpFailLit("include nesting too deep (circular include?)")
+    if depth > 256
+        zpFailLit("include nesting too deep")
         return
     end
     var first: int = 1
@@ -453,25 +468,27 @@ func zPreprocessIncludes(p: int, n: int, dir: int, depth: int)
             var nm: int = t + q1 + 1
             var nmLen: int = q2 - q1 - 1
             var full: int = 0
-            if zLen(dir) == 0
+            if dir == 0
                 full = zpCopy(nm, nmLen)
             else
-                full = zpJoin(dir, zLen(dir), nm, nmLen)
+                if zLen(dir) == 0
+                    full = zpCopy(nm, nmLen)
+                else
+                    full = zpJoin(dir, zLen(dir), nm, nmLen)
+                end
             end
             var canon: int = zpCanon(full)
+            var inInc: int = 0
             var k: int = 0
             while k < zpIncStackN
                 if zpEqStr(zpIncStack[k], canon) == 1
-                    zioErrSetLit("circular include of '")
-                    zpErrAppend(full, zLen(full))
-                    zpErrAppend("'", 1)
-                    zpErr = 1
-                    return
+                    inInc = 1
                 end
                 k = k + 1
             end
             var guard: int = zpNormalize(full)
-            if zpSetHas(guard, zLen(guard)) == 1
+            # Файл уже на стеке (цикл) или уже включён: директива — no-op.
+            if inInc == 1 || zpSetHas(guard, zLen(guard)) == 1
                 fi = e + 1
             else
                 var cl: int = 0
@@ -496,6 +513,14 @@ func zPreprocessIncludes(p: int, n: int, dir: int, depth: int)
                 if plen > 0
                     modDir = zpCopy(full, plen)
                 end
+                # как main.cpp: разделитель и заголовок — ДО рекурсии, сама
+                # рекурсия пишет processed в общий zg (out += header + processed)
+                if first == 0
+                    zgAddByte(10)
+                end
+                zgAddLit("# include: ")
+                zgAddSlice(nm, nmLen)
+                zgAddByte(10)
                 zpIncPush(canon)
                 zPreprocessIncludes(cleaned, cleanedLen, modDir, depth + 1)
                 zpIncPop()
@@ -503,13 +528,6 @@ func zPreprocessIncludes(p: int, n: int, dir: int, depth: int)
                     return
                 end
                 zpSetAdd(guard, zLen(guard))
-                if first == 0
-                    zgAddByte(10)
-                end
-                zgAddLit("# include: ")
-                zgAddSlice(nm, nmLen)
-                zgAddByte(10)
-                zgAddSlice(cleaned, cleanedLen)
                 first = 0
                 fi = e + 1
             end
@@ -537,11 +555,11 @@ func zpRootAdd(p: int)
     end
 end
 
-var zpActStack: [32]int
+var zpActStack: [256]int
 var zpActN: int = 0
 
 func zpActPush(p: int)
-    if zpActN < 32
+    if zpActN < 256
         zpActStack[zpActN] = p
         zpActN = zpActN + 1
     end
@@ -612,8 +630,8 @@ func zpUseName(t: int, tn: int) -> int
 end
 
 func zExpandUseRec(p: int, n: int, dir: int, depth: int)
-    if depth > 32
-        zpFailLit("`use`: include nesting too deep (cycle?)")
+    if depth > 256
+        zpFailLit("`use`: include nesting too deep")
         return
     end
     var fi: int = 0
@@ -678,11 +696,11 @@ func zExpandUseRec(p: int, n: int, dir: int, depth: int)
                 return
             end
             var canon: int = zpCanon(found)
+            var inAct: int = 0
             var k: int = 0
             while k < zpActN
                 if zpEqStr(zpActStack[k], canon) == 1
-                    zpFailUse(nm, nmLen, ": include cycle")
-                    return
+                    inAct = 1
                 end
                 k = k + 1
             end
@@ -690,8 +708,8 @@ func zExpandUseRec(p: int, n: int, dir: int, depth: int)
             if zpOutEmpty == 0 || zpChanged == 1
                 zgAddByte(10)
             end
-            if zpSetHas(canon, zLen(canon)) == 1
-                # уже сплайснут ранее: директива становится no-op
+            # Цикл (модуль уже в стеке) — как уже сплайснутый: no-op.
+            if inAct == 1 || zpSetHas(canon, zLen(canon)) == 1
                 zpChanged = 1
             else
                 var cl: int = 0
@@ -906,8 +924,7 @@ func zPrepareSource(filePath: int, appType: int, out: int, outLen: int) -> int
     if plen > 0
         dir = zpCopy(filePath, plen)
     end
-    zpIncStackN = 0
-    zpIncPush(filePath)
+    zRootSeed(filePath)
     zgReset()
     zPreprocessIncludes(content, cl, dir, 0)
     if zpErr != 0
@@ -917,7 +934,7 @@ func zPrepareSource(filePath: int, appType: int, out: int, outLen: int) -> int
     var srcLen: int = zgLen
     zgReset()
     var base: int = dir
-    if zLen(base) == 0
+    if base == 0 || zLen(base) == 0
         base = "."
     end
     zExpandUse(src, srcLen, base, appType)

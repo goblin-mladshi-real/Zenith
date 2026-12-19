@@ -101,13 +101,17 @@ func mDirOf(path: int) -> int
     if sl <= 0
         return 0
     end
-    var buf: int = alloc(sl + 1)
+    var n: int = sl - 1
+    if n == 0
+        n = 1
+    end
+    var buf: int = alloc(n + 1)
     var i: int = 0
-    while i < sl
+    while i < n
         poke8(buf + i, peek8(path + i))
         i = i + 1
     end
-    poke8(buf + sl, 0)
+    poke8(buf + n, 0)
     return buf
 end
 
@@ -3842,6 +3846,8 @@ func main(argc: int, argv: int) -> int
     # ---- splice include "file.z" ----
     var incDir: int = mDirOf(inputFile)
     zgReset()
+    zpSetReset()
+    zRootSeed(inputFile)
     zPreprocessIncludes(src, srcLen, incDir, 0)
     var spliced: int = zgFinish()
     if zpErrIs() != 0
