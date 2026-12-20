@@ -595,6 +595,38 @@ func zpTryCandidate(root: int, appDir: int, appLen: int, file: int, fileLen: int
     return 0
 end
 
+# кандидат для `use std::<name>`: сначала <root>/std/<file>, затем
+# <root>/std/<app>/<file> (app linux -> std/linux/). В отличие от
+# zpTryCandidate здесь НЕТ фолбэка на <root>/<file> — std-модуль обязан
+# лежать в каталоге std/, иначе случайный <root>/io.z подхватился бы.
+func zpTryStd(root: int, file: int, fileLen: int) -> int
+    var dir1: int = zpJoin(root, zLen(root), "std", 3)
+    var full: int = zpJoin(dir1, zLen(dir1), file, fileLen)
+    if zIsRegularFile(full) == 1
+        return full
+    end
+    if zpAppLen > 0
+        # <root>/std/<app>/<file> — подкаталог платформы
+        var sub: int = alloc(4 + zpAppLen + 1)
+        poke8(sub, 115)
+        poke8(sub + 1, 116)
+        poke8(sub + 2, 100)
+        poke8(sub + 3, 47)
+        var i: int = 0
+        while i < zpAppLen
+            poke8(sub + 4 + i, peek8(zpAppPtr + i))
+            i = i + 1
+        end
+        poke8(sub + 4 + zpAppLen, 0)
+        var dir2: int = zpJoin(root, zLen(root), sub, 4 + zpAppLen)
+        var full2: int = zpJoin(dir2, zLen(dir2), file, fileLen)
+        if zIsRegularFile(full2) == 1
+            return full2
+        end
+    end
+    return 0
+end
+
 # имя модуля из строки t; 1 = строка является use-директивой
 var zpRefPtr: int = 0
 var zpRefLen: int = 0
@@ -656,43 +688,84 @@ func zExpandUseRec(p: int, n: int, dir: int, depth: int)
                 zpFailLit("`use`: missing module name")
                 return
             end
+            # std::<name> — модуль стандартной библиотеки: ищем ТОЛЬКО в
+            # <корень>/std/<name>.z, затем в <корень>/std/<app>/<name>.z
+            # (для app linux — std/linux/); обычные модули ищутся как раньше
+            var isStd: int = 0
+            if nmLen >= 5
+                if zpStartsLit(nm, nmLen, "std::") == 1
+                    isStd = 1
+                end
+            end
+            var fnm: int = nm
+            var fnmLen: int = nmLen
+            if isStd == 1
+                fnm = nm + 5
+                fnmLen = nmLen - 5
+                if fnmLen == 0
+                    zpFailLit("`use std::`: missing module name")
+                    return
+                end
+            end
             # имя файла модуля: name.z (если не кончается на .z)
             var file: int = 0
             var fileLen: int = 0
-            if nmLen >= 2 && peek8(nm + nmLen - 1) == 122 && peek8(nm + nmLen - 2) == 46
-                file = nm
-                fileLen = nmLen
+            if fnmLen >= 2 && peek8(fnm + fnmLen - 1) == 122 && peek8(fnm + fnmLen - 2) == 46
+                file = fnm
+                fileLen = fnmLen
             else
-                file = zpCopy(nm, nmLen)
-                poke8(file + nmLen, 46)
-                poke8(file + nmLen + 1, 122)
-                poke8(file + nmLen + 2, 0)
-                fileLen = nmLen + 2
+                file = zpCopy(fnm, fnmLen)
+                poke8(file + fnmLen, 46)
+                poke8(file + fnmLen + 1, 122)
+                poke8(file + fnmLen + 2, 0)
+                fileLen = fnmLen + 2
             end
             # поиск: сначала корни, затем каталог вызывающего файла
             var found: int = 0
             var r: int = 0
-            while r < zpRootN && found == 0
-                if zpAppLen > 0
-                    found = zpTryCandidate(zpRootP[r], zpAppPtr, zpAppLen, file, fileLen)
+            if isStd == 1
+                while r < zpRootN && found == 0
+                    found = zpTryStd(zpRootP[r], file, fileLen)
+                    r = r + 1
                 end
                 if found == 0
-                    found = zpTryCandidate(zpRootP[r], 0, 0, file, fileLen)
+                    found = zpTryStd(dir, file, fileLen)
                 end
-                r = r + 1
-            end
-            if found == 0
-                if zpAppLen > 0
-                    found = zpTryCandidate(dir, zpAppPtr, zpAppLen, file, fileLen)
+            else
+                while r < zpRootN && found == 0
+                    if zpAppLen > 0
+                        found = zpTryCandidate(zpRootP[r], zpAppPtr, zpAppLen, file, fileLen)
+                    end
+                    if found == 0
+                        found = zpTryCandidate(zpRootP[r], 0, 0, file, fileLen)
+                    end
+                    r = r + 1
                 end
                 if found == 0
-                    found = zpTryCandidate(dir, 0, 0, file, fileLen)
+                    if zpAppLen > 0
+                        found = zpTryCandidate(dir, zpAppPtr, zpAppLen, file, fileLen)
+                    end
+                    if found == 0
+                        found = zpTryCandidate(dir, 0, 0, file, fileLen)
+                    end
                 end
             end
             if found == 0
-                zpFailUse(nm, nmLen, ": module not found (looked for ")
-                zpErrAppend(file, fileLen)
-                zpErrAppend(")", 1)
+                if isStd == 1
+                    zpFailUse(nm, nmLen, ": std module not found (looked for std/")
+                    zpErrAppend(file, fileLen)
+                    if zpAppLen > 0
+                        zpErrAppend(" and std/", 9)
+                        zpErrAppend(zpAppPtr, zpAppLen)
+                        zpErrAppend("/", 1)
+                        zpErrAppend(file, fileLen)
+                    end
+                    zpErrAppend(")", 1)
+                else
+                    zpFailUse(nm, nmLen, ": module not found (looked for ")
+                    zpErrAppend(file, fileLen)
+                    zpErrAppend(")", 1)
+                end
                 return
             end
             var canon: int = zpCanon(found)

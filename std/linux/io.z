@@ -1,0 +1,319 @@
+# std/linux/io.z — буферизованный ввод/вывод в духе libc stdio,
+# построенный на сисколах из std/linux/sys.z.
+#
+# Правило юнита: никаких билтинов компилятора (print/peek/poke/alloc/halt...)
+# — только чистый язык, asm-блоки и модули std. Адреса буферов — статические
+# глобальные массивы (BSS), malloc не нужен. Строковые операции живут
+# отдельно — см. std/linux/string.z (здесь только ввод/вывод).
+#
+# Использование:
+#   use std::io
+#   ...
+#   ioPrint("hi")       # в общий буфер stdout (4 КБ)
+#   ioNum(42)           # десятичное число в буфер
+#   ioPrintHex(255)     # "0xff" в буфер
+#   ioFlush()           # сбросить буфер на fd 1 (или ioExit)
+#
+# Буфер ввода ОБЩИЙ на все fd: читайте из одного потока (обычно stdin),
+# иначе позиции смешаются.
+
+use std::sys
+use std::string
+
+const IO_STDIN: int = 0
+const IO_STDOUT: int = 1
+const IO_STDERR: int = 2
+
+# флаги open(2) (Linux x86-64)
+const IO_O_RDONLY: int = 0
+const IO_O_WRONLY: int = 1
+const IO_O_RDWR: int = 2
+const IO_O_CREAT: int = 64
+const IO_O_TRUNC: int = 512
+const IO_O_APPEND: int = 1024
+
+const IO_EOF: int = 0 - 1
+
+# ---- низкоуровневые обёртки сисколов ----
+
+# одиночное чтение (повтор при EINTR); <0 — ошибка, 0 — EOF
+func ioRead(fd: int, buf: int, n: int) -> int
+    var r: int = sys3(SYS_READ, fd, buf, n)
+    while r == 0 - 4
+        r = sys3(SYS_READ, fd, buf, n)
+    end
+    return r
+end
+
+# записать ровно n байт (обрабатывает частичные записи и EINTR);
+# возвращает n или IO_EOF при ошибке
+func ioWriteAll(fd: int, buf: int, n: int) -> int
+    var done: int = 0
+    while done < n
+        var r: int = sys3(SYS_WRITE, fd, buf + done, n - done)
+        while r == 0 - 4
+            r = sys3(SYS_WRITE, fd, buf + done, n - done)
+        end
+        if r <= 0
+            return IO_EOF
+        end
+        done = done + r
+    end
+    return n
+end
+
+# открыть файл (mode используется только с IO_O_CREAT)
+func ioOpen(path: int, flags: int, mode: int) -> int
+    return sys3(SYS_OPEN, path, flags, mode)
+end
+
+# открыть для чтения
+func ioOpenRead(path: int) -> int
+    return ioOpen(path, IO_O_RDONLY, 0)
+end
+
+# создать/перезаписать файл для записи (O_WRONLY|O_CREAT|O_TRUNC, mode 0644)
+func ioOpenCreate(path: int) -> int
+    return ioOpen(path, IO_O_WRONLY + IO_O_CREAT + IO_O_TRUNC, 420)
+end
+
+func ioClose(fd: int) -> int
+    return sys1(SYS_CLOSE, fd)
+end
+
+# whence: 0 — начало, 1 — текущая позиция, 2 — конец
+func ioLseek(fd: int, off: int, whence: int) -> int
+    return sys3(SYS_LSEEK, fd, off, whence)
+end
+
+# напечатать строку на fd напрямую (без буфера stdout)
+func ioWriteStr(fd: int, s: int) -> int
+    return ioWriteAll(fd, s, strLen(s))
+end
+
+# ---- вывод: общий буфер stdout (4 КБ, как setvbuf в libc) ----
+
+var gIoOut: [512]int
+var gIoOutN: int = 0
+var gIoDig: [24]int
+
+# сбросить буфер вывода на указанный fd
+func ioFlushTo(fd: int)
+    if gIoOutN > 0
+        var base: int = &gIoOut
+        ioWriteAll(fd, base, gIoOutN)
+        gIoOutN = 0
+    end
+end
+
+# сбросить буфер вывода на fd 1
+func ioFlush()
+    ioFlushTo(1)
+end
+
+# байт в буфер вывода (автосброс при заполнении)
+func ioPutch(c: int)
+    if gIoOutN >= 4096
+        ioFlush()
+    end
+    var base: int = &gIoOut
+    strStore8(base + gIoOutN, c)
+    gIoOutN = gIoOutN + 1
+end
+
+# строка в буфер вывода (длиннее буфера — пишется напрямую);
+# копирование — rep movsb, а не побайтовый цикл
+func ioPrint(s: int)
+    var n: int = strLen(s)
+    if n == 0
+        return
+    end
+    if n > 4096
+        ioFlush()
+        ioWriteAll(1, s, n)
+        return
+    end
+    if gIoOutN + n > 4096
+        ioFlush()
+    end
+    var base: int = &gIoOut
+    strCopy(base + gIoOutN, s, n)
+    gIoOutN = gIoOutN + n
+end
+
+# строка + перевод строки в буфер вывода
+func ioPrintln(s: int)
+    ioPrint(s)
+    ioPutch(10)
+end
+
+# прямая запись строки на stderr (без буфера stdout)
+func ioErr(s: int)
+    ioWriteStr(2, s)
+end
+
+# десятичное число в буфер вывода (со знаком)
+func ioNum(v: int)
+    if v < 0
+        ioPutch(45)
+    end
+    var x: int = v
+    var n: int = 0
+    while x <= -10 || x >= 10
+        var d: int = x - (x / 10) * 10
+        if d < 0
+            d = 0 - d
+        end
+        gIoDig[n] = d
+        n = n + 1
+        x = x / 10
+    end
+    var d2: int = x
+    if d2 < 0
+        d2 = 0 - d2
+    end
+    ioPutch(48 + d2)
+    while n > 0
+        n = n - 1
+        ioPutch(48 + gIoDig[n])
+    end
+end
+
+# шестнадцатеричное число в буфер вывода с префиксом 0x
+# (отрицательные — в дополнительном коде, как у printf %x на unsigned)
+func ioPrintHex(v: int)
+    ioPutch(48)
+    ioPutch(120)
+    var i: int = 60
+    var started: int = 0
+    while i >= 0
+        var d: int = (v >> i) & 15
+        if d != 0 || started == 1 || i == 0
+            started = 1
+            if d < 10
+                ioPutch(48 + d)
+            else
+                ioPutch(87 + d)
+            end
+        end
+        i = i - 4
+    end
+end
+
+# сбросить буфер и завершить процесс
+func ioExit(code: int)
+    ioFlush()
+    sys1(SYS_EXIT_GROUP, code)
+end
+
+# ---- файлы: целевые чтение/запись ----
+
+# прочитать файл в буфер целиком (не больше cap байт); возвращает прочитанное
+func ioReadAll(fd: int, buf: int, cap: int) -> int
+    var total: int = 0
+    while total < cap
+        var r: int = ioRead(fd, buf + total, cap - total)
+        if r <= 0
+            return total
+        end
+        total = total + r
+    end
+    return total
+end
+
+# прочитать файл по пути в буфер; IO_EOF — файла нет/ошибка
+func ioReadFile(path: int, buf: int, cap: int) -> int
+    var fd: int = ioOpenRead(path)
+    if fd < 0
+        return IO_EOF
+    end
+    var n: int = ioReadAll(fd, buf, cap)
+    ioClose(fd)
+    return n
+end
+
+# записать буфер в файл по пути (создаёт/перезаписывает); n или IO_EOF
+func ioWriteFile(path: int, buf: int, n: int) -> int
+    var fd: int = ioOpenCreate(path)
+    if fd < 0
+        return IO_EOF
+    end
+    var r: int = ioWriteAll(fd, buf, n)
+    ioClose(fd)
+    return r
+end
+
+var gIoCat: [512]int
+
+# копировать inFd -> outFd кусками по 4 КБ; возвращает скопировано или IO_EOF
+func ioCat(inFd: int, outFd: int) -> int
+    var base: int = &gIoCat
+    var total: int = 0
+    var run: int = 1
+    while run == 1
+        var r: int = ioRead(inFd, base, 4096)
+        if r <= 0
+            run = 0
+        else
+            if ioWriteAll(outFd, base, r) == IO_EOF
+                return IO_EOF
+            end
+            total = total + r
+        end
+    end
+    return total
+end
+
+# ---- ввод: общий буфер (4 КБ) ----
+
+var gIoIn: [512]int
+var gIoInN: int = 0
+var gIoInP: int = 0
+
+# подчитать порцию из fd в буфер ввода; возвращает прочитанное или <=0
+func ioFill(fd: int) -> int
+    var base: int = &gIoIn
+    var r: int = ioRead(fd, base, 4096)
+    if r > 0
+        gIoInN = r
+        gIoInP = 0
+    end
+    return r
+end
+
+# следующий байт из буфера ввода или IO_EOF; порцию подтягивает сам
+func ioGetChar(fd: int) -> int
+    if gIoInP >= gIoInN
+        var r: int = ioFill(fd)
+        if r <= 0
+            return IO_EOF
+        end
+    end
+    var base: int = &gIoIn
+    var c: int = strLoad8(base + gIoInP)
+    gIoInP = gIoInP + 1
+    return c
+end
+
+# прочитать строку из fd в out без '\n' (перевод строки и остаток длинной
+# строки поглощаются); возвращает длину, IO_EOF — ничего не прочитано.
+# out — буфер вызывающего, cap — его размер в байтах; out[n] = 0 (NUL).
+func ioGetLine(fd: int, out: int, cap: int) -> int
+    if cap <= 0
+        return IO_EOF
+    end
+    var c: int = ioGetChar(fd)
+    if c < 0
+        return IO_EOF
+    end
+    var n: int = 0
+    while c >= 0 && c != 10
+        if n + 1 < cap
+            strStore8(out + n, c)
+            n = n + 1
+        end
+        c = ioGetChar(fd)
+    end
+    strStore8(out + n, 0)
+    return n
+end

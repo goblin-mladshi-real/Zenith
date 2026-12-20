@@ -2394,6 +2394,18 @@ end
 func cgEmitIdentName(name: int) -> int
     var vi: int = cgVarFind(name)
     if vi >= 0
+        # Array decay: bare array identifier yields its address (C semantics).
+        # Without this `f(gBuf)` passes gBuf[0] (0 for BSS) instead of the
+        # buffer pointer, and `.z` had no way to pass arrays at all.
+        if cgViArr[vi] > 0
+            var ra: int = allocReg()
+            if cgViGlobal[vi] != 0
+                emitGlobalLeaReg(ra, cgViOff[vi])
+            else
+                emitLeaRegFromBP(ra, cgViOff[vi])
+            end
+            return ra
+        end
         var r1: int = allocReg()
         var vt: int = cgViType[vi]
         var narrowVar: int = 0
@@ -4024,6 +4036,9 @@ func cgEmitCallBody(c: int) -> int
     if cgStrIs(name, "peek32") == 1 && cgCallArgc(c) == 1
         return cgEmitPeek(c, 32)
     end
+    if cgStrIs(name, "peek64") == 1 && cgCallArgc(c) == 1
+        return cgEmitPeek(c, 64)
+    end
     if cgStrIs(name, "poke") == 1 && cgCallArgc(c) == 2
         return cgEmitPoke(c, 64)
     end
@@ -4035,6 +4050,9 @@ func cgEmitCallBody(c: int) -> int
     end
     if cgStrIs(name, "poke32") == 1 && cgCallArgc(c) == 2
         return cgEmitPoke(c, 32)
+    end
+    if cgStrIs(name, "poke64") == 1 && cgCallArgc(c) == 2
+        return cgEmitPoke(c, 64)
     end
 
     # ---- sleep(ms) (codegen.cpp:3740..3776) ----
@@ -9640,9 +9658,17 @@ func cgEmitFunction(fid: int) -> int
             j = j + 1
         end
 
-        # stack-passed slots live in the caller's area (SysV [rbp+24+(slot-6)*8],
-        # Win64 shadow home [rbp+24+slot*8]) — copy them into our own frame slot
+        # stack-passed slots live in the caller's area (SysV [rbp+srcBase+(slot-6)*8],
+        # Win64 shadow home [rbp+srcBase+slot*8]) — copy them into our own frame slot
         # so the body reads params only via varInfo offsets (all below rbp).
+        # srcBase: пролог эмитирует `push rbx` только при hasLocals (см. выше) —
+        # без него rbp = caller_rsp-16 вместо caller_rsp-24, и стековые аргументы
+        # читаются на 8 байт выше своего места (поля структур-параметров без
+        # локальных переменных сдвигались).
+        var srcBase: int = 16
+        if hasLocals > 0
+            srcBase = 24
+        end
         var nRegs: int = 4
         if cgSysvAbi != 0
             nRegs = 6
@@ -9652,9 +9678,9 @@ func cgEmitFunction(fid: int) -> int
             var slot2: int = paramSlot + j
             if slot2 >= nRegs
                 var off2: int = -(paramBytes - slot2 * 8)
-                var srcOff: int = 24 + slot2 * 8
+                var srcOff: int = srcBase + slot2 * 8
                 if cgSysvAbi != 0
-                    srcOff = 24 + (slot2 - 6) * 8
+                    srcOff = srcBase + (slot2 - 6) * 8
                 end
                 if isFl == 1
                     emitFloatLoadFromBP(0, srcOff)

@@ -1,0 +1,237 @@
+# std/linux/sys.z — обёртки над syscall x86-64 для стандартной библиотеки.
+#
+# Правило юнита: никаких билтинов (print/peek/poke/alloc...) — только чистый
+# язык и asm-блоки. Канон повторяет src/zio.z: номер сискола в rax, аргументы
+# в rdi/rsi/rdx/r10/r8/r9 (4-й аргумент сискола — r10, НЕ rcx), результат
+# возвращается записью в слот последнего параметра и обычным `return`.
+#
+# Раскладка слотов кадра (cgSetupFunc): для N int-параметров param i
+# (0-based) лежит в [rbp - 8*(N - i)] — первый объявленный параметр на самом
+# далёком слоте, последний на [rbp-8].
+
+# ---- сискольные обёртки ----
+
+# syscall(nr, a): rax=nr, rdi=a
+func sys1(nr: int, a: int) -> int
+    asm {
+        mov rax, [rbp-16]
+        mov rdi, [rbp-8]
+        syscall
+        mov [rbp-8], rax
+    }
+    return a
+end
+
+# syscall(nr, a, b): +rsi=b
+func sys2(nr: int, a: int, b: int) -> int
+    asm {
+        mov rax, [rbp-24]
+        mov rdi, [rbp-16]
+        mov rsi, [rbp-8]
+        syscall
+        mov [rbp-8], rax
+    }
+    return b
+end
+
+# syscall(nr, a, b, c): +rdx=c
+func sys3(nr: int, a: int, b: int, c: int) -> int
+    asm {
+        mov rax, [rbp-32]
+        mov rdi, [rbp-24]
+        mov rsi, [rbp-16]
+        mov rdx, [rbp-8]
+        syscall
+        mov [rbp-8], rax
+    }
+    return c
+end
+
+# syscall(nr, a, b, c, d): 4-й аргумент — в r10 (сискольная ABI)
+func sys4(nr: int, a: int, b: int, c: int, d: int) -> int
+    asm {
+        mov rax, [rbp-40]
+        mov rdi, [rbp-32]
+        mov rsi, [rbp-24]
+        mov rdx, [rbp-16]
+        mov r10, [rbp-8]
+        syscall
+        mov [rbp-8], rax
+    }
+    return d
+end
+
+# syscall(nr, a, b, c, d, e): +r8=e
+func sys5(nr: int, a: int, b: int, c: int, d: int, e: int) -> int
+    asm {
+        mov rax, [rbp-48]
+        mov rdi, [rbp-40]
+        mov rsi, [rbp-32]
+        mov rdx, [rbp-24]
+        mov r10, [rbp-16]
+        mov r8, [rbp-8]
+        syscall
+        mov [rbp-8], rax
+    }
+    return e
+end
+
+# syscall(nr, a, b, c, d, e, f): 6 аргументов (нужен для mmap)
+func sys6(nr: int, a: int, b: int, c: int, d: int, e: int, f: int) -> int
+    asm {
+        mov rax, [rbp-56]
+        mov rdi, [rbp-48]
+        mov rsi, [rbp-40]
+        mov rdx, [rbp-32]
+        mov r10, [rbp-24]
+        mov r8, [rbp-16]
+        mov r9, [rbp-8]
+        syscall
+        mov [rbp-8], rax
+    }
+    return f
+end
+
+# ---- номера сисколов Linux x86-64 (выборка, нужная std) ----
+
+const SYS_READ: int = 0
+const SYS_WRITE: int = 1
+const SYS_OPEN: int = 2
+const SYS_CLOSE: int = 3
+const SYS_STAT: int = 4
+const SYS_FSTAT: int = 5
+const SYS_LSEEK: int = 8
+const SYS_MMAP: int = 9
+const SYS_MUNMAP: int = 11
+const SYS_IOCTL: int = 16
+const SYS_PREAD: int = 17
+const SYS_PWRITE: int = 18
+const SYS_ACCESS: int = 21
+const SYS_PIPE: int = 22
+const SYS_DUP: int = 32
+const SYS_DUP2: int = 33
+const SYS_NANOSLEEP: int = 35
+const SYS_GETPID: int = 39
+const SYS_SOCKET: int = 41
+const SYS_CONNECT: int = 42
+const SYS_ACCEPT: int = 43
+const SYS_SENDTO: int = 44
+const SYS_RECVFROM: int = 45
+const SYS_BIND: int = 49
+const SYS_LISTEN: int = 50
+const SYS_GETSOCKNAME: int = 51
+const SYS_EXIT: int = 60
+const SYS_FCNTL: int = 72
+const SYS_GETCWD: int = 79
+const SYS_CHDIR: int = 80
+const SYS_MKDIR: int = 83
+const SYS_RMDIR: int = 84
+const SYS_UNLINK: int = 87
+const SYS_READLINK: int = 89
+const SYS_CHMOD: int = 90
+const SYS_GETUID: int = 102
+const SYS_GETGID: int = 104
+const SYS_GETEUID: int = 107
+const SYS_GETEGID: int = 108
+const SYS_GETPPID: int = 110
+const SYS_ARCH_PRCTL: int = 158
+const SYS_GETDENTS64: int = 217
+const SYS_FLOCK: int = 73
+const SYS_CLOCK_GETTIME: int = 228
+const SYS_EXIT_GROUP: int = 231
+const SYS_OPENAT: int = 257
+const SYS_MKDIRAT: int = 258
+const SYS_NEWFSTATAT: int = 262
+const SYS_UNLINKAT: int = 263
+
+# ---- расширенная выборка (тот же обычный стиль: номер + обёртки sysN) ----
+
+# процесс/сигналы
+const SYS_FORK: int = 57
+const SYS_EXECVE: int = 59
+const SYS_WAIT4: int = 61
+const SYS_KILL: int = 62
+const SYS_UNAME: int = 63
+const SYS_FUTEX: int = 202
+const SYS_GETTID: int = 186
+const SYS_SETUID: int = 105
+const SYS_SETGID: int = 106
+const SYS_SETPGID: int = 109
+const SYS_SETSID: int = 112
+const SYS_GETPGRP: int = 111
+const SYS_GETPGID: int = 121
+const SYS_GETSID: int = 124
+const SYS_GETGROUPS: int = 115
+const SYS_SETGROUPS: int = 116
+const SYS_PTRACE: int = 101
+const SYS_PRCTL: int = 157
+const SYS_SCHED_YIELD: int = 24
+
+# файлы/файловая система
+const SYS_FSYNC: int = 74
+const SYS_FDATASYNC: int = 75
+const SYS_TRUNCATE: int = 76
+const SYS_FTRUNCATE: int = 77
+const SYS_GETDENTS: int = 78
+const SYS_RENAME: int = 82
+const SYS_UMASK: int = 95
+const SYS_STATFS: int = 137
+const SYS_FSTATFS: int = 138
+const SYS_SYNC: int = 162
+const SYS_FALLOCATE: int = 285
+const SYS_RENAMEAT: int = 264
+const SYS_LINKAT: int = 265
+const SYS_READLINKAT: int = 267
+const SYS_FCHMODAT: int = 268
+const SYS_FCHOWNAT: int = 269
+const SYS_RENAMEAT2: int = 316
+const SYS_MEMFD_CREATE: int = 319
+const SYS_CLOSE_RANGE: int = 436
+
+# память
+const SYS_BRK: int = 12
+const SYS_MPROTECT: int = 10
+const SYS_MREMAP: int = 25
+const SYS_MADVISE: int = 28
+const SYS_MSYNC: int = 144
+const SYS_MLOCK: int = 149
+const SYS_MUNLOCK: int = 150
+
+# время
+const SYS_TIME: int = 201
+const SYS_GETTIMEOFDAY: int = 96
+const SYS_GETRLIMIT: int = 97
+const SYS_SETRLIMIT: int = 160
+const SYS_GETRUSAGE: int = 98
+const SYS_SYSINFO: int = 99
+const SYS_TIMES: int = 100
+const SYS_CLOCK_GETRES: int = 229
+const SYS_CLOCK_NANOSLEEP: int = 230
+
+# сеть
+const SYS_SENDMSG: int = 46
+const SYS_RECVMSG: int = 47
+const SYS_SHUTDOWN: int = 48
+const SYS_SETSOCKOPT: int = 54
+const SYS_GETSOCKOPT: int = 55
+
+# poll/epoll/eventfd
+const SYS_POLL: int = 7
+const SYS_SELECT: int = 23
+const SYS_EPOLL_WAIT: int = 232
+const SYS_EPOLL_CTL: int = 233
+const SYS_TIMERFD_CREATE: int = 283
+const SYS_SIGNALFD4: int = 289
+const SYS_EVENTFD2: int = 290
+const SYS_EPOLL_CREATE1: int = 291
+const SYS_DUP3: int = 292
+const SYS_PIPE2: int = 293
+const SYS_INOTIFY_INIT1: int = 294
+const SYS_PSELECT6: int = 270
+const SYS_PPOLL: int = 271
+
+# случайные числа и statx
+const SYS_GETRANDOM: int = 318
+const SYS_STATX: int = 332
+const SYS_PREADV2: int = 327
+const SYS_PWRITEV2: int = 328

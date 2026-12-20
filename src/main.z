@@ -418,7 +418,7 @@ var gLF: [8192]int
 var gLFN: int
 var gTLine: [4096]int
 var gAppLine: [4096]int
-var gAppType: [64]int
+var gAppTypeStr: [64]int
 var gOwner: [4096]int
 var gStem: [4096]int
 var gLibDir: [4096]int
@@ -2382,7 +2382,7 @@ func cmdBuild(libModeIn: int, bugOn: int, bugStrict: int, argc: int, argv: int) 
         eprintln("Add e.g. 'app linux' or 'app console' to the file that has main().")
         return 1
     end
-    sSet(&gAppType, "")
+    sSet(&gAppTypeStr, "")
     var ap: int = &gAppLine
     var k: int = 0
     while k < mSLen(&gAppLine) && peek8(ap + k) != 32 && peek8(ap + k) != 9
@@ -2395,7 +2395,7 @@ func cmdBuild(libModeIn: int, bugOn: int, bugStrict: int, argc: int, argv: int) 
     while k < mSLen(&gAppLine) && peek8(ap + k) != 32 && peek8(ap + k) != 9
         k = k + 1
     end
-    sAddRange(&gAppType, &gAppLine, ts, k)
+    sAddRange(&gAppTypeStr, &gAppLine, ts, k)
 
     var compilerPath: int = zExeDirStr()
 
@@ -2422,7 +2422,7 @@ func cmdBuild(libModeIn: int, bugOn: int, bugStrict: int, argc: int, argv: int) 
             var rc: int = 0
             var fileSrc: int = 0
             var fileSrcLen: int = 0
-            if zPrepareSource(file, &gAppType, &fileSrc, &fileSrcLen) != 0
+            if zPrepareSource(file, &gAppTypeStr, &fileSrc, &fileSrcLen) != 0
                 errLine(zioErr())
                 return 1
             end
@@ -2549,7 +2549,7 @@ func cmdBuild(libModeIn: int, bugOn: int, bugStrict: int, argc: int, argv: int) 
         var file: int = gFiles[fi]
         var src: int = 0
         var srcLen: int = 0
-        if zPrepareSource(file, &gAppType, &src, &srcLen) != 0
+        if zPrepareSource(file, &gAppTypeStr, &src, &srcLen) != 0
             errLine(zioErr())
             return 1
         end

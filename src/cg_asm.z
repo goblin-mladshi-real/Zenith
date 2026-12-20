@@ -217,6 +217,9 @@ var gAsmT: int = 0
 var gAsmR: int = 0
 var gAsmB: int = 0
 var gAsmD: int = 0
+# ширина прямого регистр-операнда в битах (8 для al..r15b, 0 иначе) —
+# без неё 8-битное имя молча шло как 64-битное и портило соседние байты
+var gAsmWd: int = 0
 # текущее рабочее окно строки (p,n) + второе окно для baseStr/dispStr
 var gAsmP: int = 0
 var gAsmN: int = 0
@@ -252,6 +255,43 @@ end
 # не пересекаются, но порядок дословный.
 func cgAsmRegIndex(id: int) -> int
     return cgAsmRegIndexView(cgStrPtr(id), cgStrLen(id))
+end
+
+# ширина регистра по имени: 64/32/16/8, 0 — не регистр. Имена в таблицах
+# не пересекаются (cgAsmEqLit сравнивает длину), поэтому порядок не важен.
+func cgAsmRegBits(p: int, n: int) -> int
+    if n == 0
+        return 0
+    end
+    var i: int = 0
+    while i < 16
+        if cgAsmEqLit(p, n, kAsmR8[i]) == 1
+            return 8
+        end
+        i = i + 1
+    end
+    i = 0
+    while i < 16
+        if cgAsmEqLit(p, n, kAsmR16[i]) == 1
+            return 16
+        end
+        i = i + 1
+    end
+    i = 0
+    while i < 16
+        if cgAsmEqLit(p, n, kAsmR32[i]) == 1
+            return 32
+        end
+        i = i + 1
+    end
+    i = 0
+    while i < 16
+        if cgAsmEqLit(p, n, kAsmR64[i]) == 1
+            return 64
+        end
+        i = i + 1
+    end
+    return 0
 end
 
 # таблицы имён регистров (codegen.cpp:6871-6874); инициализируются в
@@ -424,6 +464,7 @@ func cgAsmParseOp(id: int)
     gAsmR = 0
     gAsmB = 0
     gAsmD = 0
+    gAsmWd = 0
     gAsmP = cgStrPtr(id)
     gAsmN = cgStrLen(id)
     cgAsmTrim()
@@ -529,6 +570,7 @@ func cgAsmParseOp(id: int)
     if ri >= 0
         gAsmT = 1
         gAsmR = ri
+        gAsmWd = cgAsmRegBits(gAsmP, gAsmN)
         return
     end
     # CRx: size>=3 && 'cr' префикс (поиск по сырому окну, регистр как в C++)
@@ -692,13 +734,69 @@ func cgEmitAsmInstr(mnId: int, o1Id: int, o2Id: int, o3Id: int, ws: int)
     r1 = gAsmR
     b1 = gAsmB
     d1 = gAsmD
+    var w1: int = gAsmWd
     cgAsmParseOp(o2Id)
     t2 = gAsmT
     r2 = gAsmR
     b2 = gAsmB
     d2 = gAsmD
+    var w2: int = gAsmWd
 
     if cgStrIs(mnId, "mov") == 1
+        # 8-битные регистры (al, dl, sil, r8b...) — настоящий байтовый mov
+        # (0x88/0x8A/0xB0), как в ветке asm16: раньше имена восьмибитных
+        # регистров молча расширялись до 64-битных и портили соседние байты
+        if w1 == 8 || w2 == 8
+            if t1 == 1 && t2 == 1
+                cgAsmRex(0, r2 >= 8, 0, r1 >= 8)
+                emit8(0x88)
+                cgAsmModrm(3, r2, r1)
+                return
+            end
+            if t1 == 1 && t2 == 2
+                cgAsmRex(0, 0, 0, r1 >= 8)
+                emit8(0xB0 + (r1 & 7))
+                emit8(d2)
+                return
+            end
+            if t1 == 1 && t2 == 3
+                if b2 < 0
+                    cgAsmRex(0, r1 >= 8, 0, 0)
+                    emit8(0x8A)
+                    cgAsmModrm(0, r1, 4)
+                    emit8(0x25)
+                    emit32(d2)
+                    return
+                end
+                cgAsmRex(0, r1 >= 8, 0, b2 >= 8)
+                emit8(0x8A)
+                cgAsmModrm(2, r1, b2)
+                if b2 == 4
+                    emit8(0x24)
+                end
+                emit32(d2)
+                return
+            end
+            if t1 == 3 && t2 == 1
+                if b1 < 0
+                    cgAsmRex(0, r2 >= 8, 0, 0)
+                    emit8(0x88)
+                    cgAsmModrm(0, r2, 4)
+                    emit8(0x25)
+                    emit32(d1)
+                    return
+                end
+                cgAsmRex(0, r2 >= 8, 0, b1 >= 8)
+                emit8(0x88)
+                cgAsmModrm(2, r2, b1)
+                if b1 == 4
+                    emit8(0x24)
+                end
+                emit32(d1)
+                return
+            end
+            return
+        end
         if t1 == 1 && t2 == 1
             cgAsmRex(w64, r2 >= 8, 0, r1 >= 8)
             emit8(0x89)
@@ -763,6 +861,44 @@ func cgEmitAsmInstr(mnId: int, o1Id: int, o2Id: int, o3Id: int, ws: int)
             emit8(0x0F)
             emit8(0x22)
             cgAsmModrm(3, r1, r2)
+            return
+        end
+        return
+    end
+
+    # movzx r32/r64, r8/m8 (0F B6) | r16/m16 (0F B7) — нулевое расширение:
+    # байтовая загрузка без мусора в старших битах (для памяти по умолчанию
+    # байтовый вариант, как у настоящих ассемблеров)
+    if cgStrIs(mnId, "movzx") == 1
+        if t1 == 1 && t2 == 1
+            var zc: int = 0xB6
+            if w2 == 16
+                zc = 0xB7
+            end
+            cgAsmRex(w64, r1 >= 8, 0, r2 >= 8)
+            emit8(0x0F)
+            emit8(zc)
+            cgAsmModrm(3, r1, r2)
+            return
+        end
+        if t1 == 1 && t2 == 3
+            if b2 < 0
+                cgAsmRex(w64, r1 >= 8, 0, 0)
+                emit8(0x0F)
+                emit8(0xB6)
+                cgAsmModrm(0, r1, 4)
+                emit8(0x25)
+                emit32(d2)
+                return
+            end
+            cgAsmRex(w64, r1 >= 8, 0, b2 >= 8)
+            emit8(0x0F)
+            emit8(0xB6)
+            cgAsmModrm(2, r1, b2)
+            if b2 == 4
+                emit8(0x24)
+            end
+            emit32(d2)
             return
         end
         return
@@ -1071,6 +1207,62 @@ func cgEmitAsmInstr(mnId: int, o1Id: int, o2Id: int, o3Id: int, ws: int)
     end
     if cgStrIs(mnId, "lock") == 1
         emit8(0xF0)
+        return
+    end
+
+    # rep/repe/repne — префиксы строковых инструкций (0xF3/0xF2). Пишутся
+    # либо отдельной строкой перед строковой инструкцией, либо одной строкой
+    # `rep movsb`: тогда операнд-инструкция эмитится сразу за префиксом.
+    if cgStrIs(mnId, "rep") == 1 || cgStrIs(mnId, "repe") == 1 || cgStrIs(mnId, "repz") == 1
+        emit8(0xF3)
+        if o1Id != 0
+            cgEmitAsmInstr(o1Id, o2Id, o3Id, 0, ws)
+        end
+        return
+    end
+    if cgStrIs(mnId, "repne") == 1 || cgStrIs(mnId, "repnz") == 1
+        emit8(0xF2)
+        if o1Id != 0
+            cgEmitAsmInstr(o1Id, o2Id, o3Id, 0, ws)
+        end
+        return
+    end
+
+    # string instructions (64-bit path): needed as operands of `rep` above.
+    # The 16-bit cgEmitAsm16Instr already has these; the 64-bit path lacked
+    # them, so `rep movsb` emitted F3 and then dropped the A4.
+    if cgStrIs(mnId, "movsb") == 1
+        emit8(0xA4)
+        return
+    end
+    if cgStrIs(mnId, "movsw") == 1
+        emit8(0xA5)
+        return
+    end
+    if cgStrIs(mnId, "movsq") == 1
+        emit8(0x48)
+        emit8(0xA5)
+        return
+    end
+    if cgStrIs(mnId, "cmpsb") == 1
+        emit8(0xA6)
+        return
+    end
+    if cgStrIs(mnId, "stosb") == 1
+        emit8(0xAA)
+        return
+    end
+    if cgStrIs(mnId, "stosq") == 1
+        emit8(0x48)
+        emit8(0xAB)
+        return
+    end
+    if cgStrIs(mnId, "lodsb") == 1
+        emit8(0xAC)
+        return
+    end
+    if cgStrIs(mnId, "scasb") == 1
+        emit8(0xAE)
         return
     end
 

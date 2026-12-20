@@ -1,0 +1,177 @@
+# std/linux/string.z — строки и побайтовая память для стандартной
+# библиотеки (аналог libc <string.h>), без единого билтина компилятора.
+#
+# Правило юнита: никаких билтинов компилятора (print/peek/poke/alloc/halt...)
+# — только чистый язык и asm-блоки. Низкоуровневый доступ — asm
+# (movzx/mov), массовое копирование — rep movsb (аппаратный блочный
+# перенос, как в оптимизированных libc).
+#
+# Использование:
+#   use std::string
+#   ...
+#   strLen("hi")        #2
+#   strEq(a, b)         # 1/0
+#   strCpy(dst, src)    # копия с NUL, возвращает dst
+#   strAtoi("42")       #42
+
+# ---- побайтовый доступ (asm, без билтинов) ----
+
+# байт по адресу (нулевое расширение)
+func strLoad8(addr: int) -> int
+    asm {
+        mov rax, [rbp-8]
+        movzx eax, [rax]
+        mov [rbp-8], rax
+    }
+    return addr
+end
+
+# записать байт по адресу (старшие байты слова не трогаются)
+func strStore8(addr: int, v: int)
+    asm {
+        mov rax, [rbp-16]
+        mov rdx, [rbp-8]
+        mov [rax], dl
+    }
+end
+
+# 64-битное слово по адресу (аналог peek64 без билтина)
+func strLoad64(addr: int) -> int
+    asm {
+        mov rax, [rbp-8]
+        mov rax, [rax]
+        mov [rbp-8], rax
+    }
+    return addr
+end
+
+# записать 64-битное слово по адресу (аналог poke64 без билтина)
+func strStore64(addr: int, v: int)
+    asm {
+        mov rax, [rbp-16]
+        mov rdx, [rbp-8]
+        mov [rax], rdx
+    }
+end
+
+# копировать n байт src -> dst одним rep movsb (оптимизированный путь:
+# аппаратный блочный перенос вместо побайтового цикла на Z-уровне)
+func strCopy(dst: int, src: int, n: int)
+    if n <= 0
+        return
+    end
+    asm {
+        mov rdi, [rbp-24]
+        mov rsi, [rbp-16]
+        mov rcx, [rbp-8]
+        cld
+        rep movsb
+    }
+end
+
+# ---- строки ----
+
+# длина NUL-терминированной строки
+func strLen(s: int) -> int
+    var i: int = 0
+    while strLoad8(s + i) != 0
+        i = i + 1
+    end
+    return i
+end
+
+# равенство строк (1/0)
+func strEq(a: int, b: int) -> int
+    var i: int = 0
+    while strLoad8(a + i) == strLoad8(b + i)
+        if strLoad8(a + i) == 0
+            return 1
+        end
+        i = i + 1
+    end
+    return 0
+end
+
+# сравнение строк: <0, 0, >0 (по первому отличающемуся байту)
+func strCmp(a: int, b: int) -> int
+    var i: int = 0
+    var ca: int = strLoad8(a)
+    var cb: int = strLoad8(b)
+    while ca != 0 && ca == cb
+        i = i + 1
+        ca = strLoad8(a + i)
+        cb = strLoad8(b + i)
+    end
+    return ca - cb
+end
+
+# строка начинается с prefix (1/0)
+func strStartsWith(s: int, prefix: int) -> int
+    var i: int = 0
+    while strLoad8(prefix + i) != 0
+        if strLoad8(s + i) != strLoad8(prefix + i)
+            return 0
+        end
+        i = i + 1
+    end
+    return 1
+end
+
+# копия строки src в dst (включая NUL); возвращает dst
+func strCpy(dst: int, src: int) -> int
+    var n: int = strLen(src)
+    strCopy(dst, src, n + 1)
+    return dst
+end
+
+# первый символ c в s или 0
+func strChr(s: int, c: int) -> int
+    var i: int = 0
+    var v: int = strLoad8(s)
+    while v != 0
+        if v == c
+            return s + i
+        end
+        i = i + 1
+        v = strLoad8(s + i)
+    end
+    return 0
+end
+
+# первое вхождение needle в hay или 0
+func strStr(hay: int, needle: int) -> int
+    var n: int = strLen(needle)
+    if n == 0
+        return hay
+    end
+    var i: int = 0
+    var hl: int = strLen(hay)
+    while i + n <= hl
+        if strStartsWith(hay + i, needle) == 1
+            return hay + i
+        end
+        i = i + 1
+    end
+    return 0
+end
+
+# десятичное число из строки (со знаком); нечисловый хвост игнорируется
+func strAtoi(s: int) -> int
+    var i: int = 0
+    var neg: int = 0
+    if strLoad8(s) == 45
+        neg = 1
+        i = 1
+    end
+    var v: int = 0
+    var c: int = strLoad8(s + i)
+    while c >= 48 && c <= 57
+        v = v * 10 + (c - 48)
+        i = i + 1
+        c = strLoad8(s + i)
+    end
+    if neg == 1
+        v = 0 - v
+    end
+    return v
+end
