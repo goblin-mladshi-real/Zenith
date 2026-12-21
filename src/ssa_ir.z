@@ -798,6 +798,10 @@ func ssirCollectLocals(start: int, len: int) -> int
                 if ssirCollectLocals(cgF(sid, 0), cgF(sid, 1)) != 0
                     return 1
                 end
+            else if t == 25
+                if ssirCollectLocals(cgF(sid, 0), cgF(sid, 1)) != 0
+                    return 1
+                end
             else if t == 24
                 var fname: int = cgF(sid, 0)
                 if ssirVarFind(fname) == 0
@@ -1093,7 +1097,9 @@ end
 func ssirBuiltinCode(name: int, tc: int, isErr: int) -> int
     var code: int = 0
     var nl: int = 0
-    if cgStrIs(name, "println") == 1 || cgStrIs(name, "printLn") == 1 || cgStrIs(name, "eprintln") == 1 || cgStrIs(name, "eprintLn") == 1
+    # как в cgTryLinuxCall (cg_expr.z): write(fd, value) + "\n" для всей
+    # семьи, кроме eprint (он без перевода строки)
+    if cgStrIs(name, "print") == 1 || cgStrIs(name, "println") == 1 || cgStrIs(name, "printLn") == 1 || cgStrIs(name, "eprintln") == 1 || cgStrIs(name, "eprintLn") == 1
         nl = 1
     end
     if cgStrIs(name, "print") == 1 || cgStrIs(name, "println") == 1 || cgStrIs(name, "printLn") == 1
@@ -1307,6 +1313,60 @@ func ssirEnsureForVar(name: int) -> int
     end
     var reg: int = ssirDeclareLocal(name, &ssirTyInt, 0, SSIR_K_VAR)
     return reg
+end
+
+# ===================== try/catch =====================
+# Стек вложенных try текущей функции: catch-блок (0 = ещё не выделен —
+# он нужен только если внутри реально есть throw) и функция-обработчик.
+var ssirTryCatchB: [64]int
+var ssirTryHandler: [64]int
+var ssirTryN: int = 0
+
+# Слот ошибки = переменная с именем первого параметра обработчика catch
+# (его первый параметр получает пойманную ошибку). Объявляется лениво.
+func ssirTryErrReg(hFid: int) -> int
+    if hFid == 0
+        return 0
+    end
+    var ps: int = cgF(hFid, 1)
+    if cgF(hFid, 2) < 7
+        return 0
+    end
+    var nm: int = cgSide(ps)
+    var reg: int = ssirVarFind(nm)
+    if reg != 0
+        return reg
+    end
+    return ssirDeclareLocal(nm, cgSideBase + (ps + 1) * 4, 0, SSIR_K_VAR)
+end
+
+# Вызов функции-обработчика catch с ошибкой в первом параметре.
+func ssirTryCallHandler(hFid: int) -> int
+    if hFid == 0
+        return 0
+    end
+    var er: int = ssirTryErrReg(hFid)
+    if ssirHasErr() != 0
+        return 1
+    end
+    var argc: int = 0
+    if er != 0
+        ssirEmit(SSIR_ARG, 0, 0, er, 0, 0, 0, ssirRVType[er])
+        argc = 1
+    end
+    var fi: int = ssirFuncIndex(cgF(hFid, 0))
+    if fi < 0
+        ssirErrLit("SSA IR: unknown catch handler: ")
+        ssirErrAppendStrId(cgF(hFid, 0))
+        return 1
+    end
+    var rt: int = ssirFnRet[fi]
+    var dst: int = 0
+    if rt != SSIR_T_VOID
+        dst = ssirNewReg(rt, SSIR_K_TEMP, 0)
+    end
+    ssirEmit(SSIR_CALL, dst, 0, argc, 0, 0, fi, rt)
+    return 0
 end
 
 func ssirStmt(s: int) -> int
@@ -1591,6 +1651,76 @@ func ssirStmt(s: int) -> int
         ssirErrLit("SSA IR: inline asm is not supported yet")
         return 1
     end
+    if st == 26
+        # throw(<expr>): значение ошибки кладём в переменную обработчика
+        # ближайшего catch и уходим в его блок; catch-блок выделяется лениво
+        # — только при реальном throw (иначе он был бы недостижим).
+        if ssirTryN > 0
+            if ssirTryCatchB[ssirTryN - 1] == 0
+                ssirTryCatchB[ssirTryN - 1] = ssirAllocBlock(ssirCurFn)
+            end
+            if cgF(s, 0) != 0
+                var thc: int = ssirExprTC(cgF(s, 0))
+                var thv: int = ssirExpr(cgF(s, 0))
+                if ssirHasErr() != 0
+                    return 1
+                end
+                var therr: int = ssirTryErrReg(ssirTryHandler[ssirTryN - 1])
+                if ssirHasErr() != 0
+                    return 1
+                end
+                if therr != 0
+                    thv = ssirCoerce(thv, thc, ssirRVType[therr])
+                    ssirEmit(SSIR_MOV, therr, thv, 0, 0, 0, 0, ssirRVType[therr])
+                end
+            end
+            ssirTermBr(ssirTryCatchB[ssirTryN - 1])
+            return 0
+        end
+        # throw без catch в этой функции: выходим из функции с нулём
+        if cgF(s, 0) != 0
+            ssirExpr(cgF(s, 0))
+            if ssirHasErr() != 0
+                return 1
+            end
+        end
+        var xnb: int = ssirAllocBlock(ssirCurFn)
+        ssirTermBr(xnb)
+        ssirCurBlk = xnb
+        var xnv: int = 0
+        if ssirFnRet[ssirCurFn] != SSIR_T_VOID
+            xnv = ssirZero(ssirFnRet[ssirCurFn])
+        end
+        ssirTermRet(xnv)
+        return 0
+    end
+    if st == 25
+        if ssirTryN >= 64
+            ssirErrLit("SSA IR: try nesting is too deep")
+            return 1
+        end
+        ssirTryCatchB[ssirTryN] = 0
+        ssirTryHandler[ssirTryN] = cgF(s, 2)
+        ssirTryN = ssirTryN + 1
+        if ssirStmtBlock(cgF(s, 0), cgF(s, 1)) != 0
+            return 1
+        end
+        ssirTryN = ssirTryN - 1
+        var tcb: int = ssirTryCatchB[ssirTryN]
+        if tcb == 0
+            # внутри не было throw — catch недостижим, тело просто выполняется
+            return 0
+        end
+        var tjb: int = ssirAllocBlock(ssirCurFn)
+        ssirTermBr(tjb)
+        ssirCurBlk = tcb
+        if ssirTryCallHandler(ssirTryHandler[ssirTryN]) != 0
+            return 1
+        end
+        ssirTermBr(tjb)
+        ssirCurBlk = tjb
+        return 0
+    end
     ssirErrLit("SSA IR: unsupported statement kind ")
     ssirErrInt(st)
     return 1
@@ -1603,6 +1733,7 @@ func ssirLowerFunc(fi: int) -> int
     ssirVarN = 0
     ssirBreakN = 0
     ssirContN = 0
+    ssirTryN = 0
     cgVarClear()
     ssirFnVar0[fi] = ssirVVarN
     ssirFnParam0[fi] = ssirParamRegN
@@ -1650,6 +1781,9 @@ func ssirLowerFunc(fi: int) -> int
     if ssirStmtBlock(cgF(fid, 9), cgF(fid, 10)) != 0
         return 1
     end
+    # ленивые объявления переменных в теле (слот ошибки try/catch) могут
+    # добавить var-индексы — пересчитываем, иначе SSA-анализ их не видит.
+    ssirFnVarN[fi] = ssirVVarN - ssirFnVar0[fi]
     if ssirCurBlk != 0 && ssirBTerm[ssirCurBlk] == 0
         ssirTermRet(0)
     end

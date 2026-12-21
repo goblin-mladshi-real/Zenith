@@ -278,6 +278,10 @@ func cgDetectVkStmt(s: int)
         cgDetectVkExpr(cgF(s, 2))
         cgDetectVkExpr(cgF(s, 3))
         cgDetectVkBlock(cgF(s, 4), cgF(s, 5))
+    else if t == N_THROW
+        cgDetectVkExpr(cgF(s, 0))
+    else if t == N_TRY
+        cgDetectVkBlock(cgF(s, 0), cgF(s, 1))
     end
 end
 
@@ -417,6 +421,10 @@ func cgDetectNetSockStmt(s: int)
         cgDetectNetSockExpr(cgF(s, 2))
         cgDetectNetSockExpr(cgF(s, 3))
         cgDetectNetSockBlock(cgF(s, 4), cgF(s, 5))
+    else if t == N_THROW
+        cgDetectNetSockExpr(cgF(s, 0))
+    else if t == N_TRY
+        cgDetectNetSockBlock(cgF(s, 0), cgF(s, 1))
     end
 end
 

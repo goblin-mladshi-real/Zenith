@@ -1042,6 +1042,14 @@ func lcLowerStmt(s: int)
         end
         return
     end
+    if t == N_THROW
+        azSet(s, 0, lowerExpr(azGet(s, 0)))
+        return
+    end
+    if t == N_TRY
+        lcLowerBlock(azGet(s, 0), azGet(s, 1))
+        return
+    end
 end
 
 func lcLowerBlock(st: int, ln: int)

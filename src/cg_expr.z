@@ -2340,6 +2340,10 @@ func cgCollectStmtStrings(sid: int)
         cgCollectExprStrings(cgF(sid, 2))
         cgCollectExprStrings(cgF(sid, 3))
         cgCollectBlockStrings(cgF(sid, 4), cgF(sid, 5))
+    else if t == N_THROW
+        cgCollectExprStrings(cgF(sid, 0))
+    else if t == N_TRY
+        cgCollectBlockStrings(cgF(sid, 0), cgF(sid, 1))
     end
     # N_PTRASSIGN и N_ASM в C++ collectStmtStrings НЕТ (там это отдельные
     # PtrAssignStmt/AsmStmt, а веток для них в цепочке dynamic_cast не
@@ -9483,6 +9487,63 @@ func cgEmitStmt(s: int) -> int
         return 0
     end
 
+    # try/catch: throw(<expr>) — значение ошибки кладём в слот ошибки кадра
+    # (сам expr при нехватке регистров спиллится на стек аллокатором) и
+    # уходим к ближайшему catch; если try в этой функции нет — выходим из
+    # функции, ошибка остаётся в слоте.
+    if st == N_THROW
+        if cgErrSlotOff == 0
+            cgErrSet("throw: function has no error slot (no try/throw in body)")
+            return -1
+        end
+        var thrR: int = cgEmitExpr(cgF(s, 0))
+        if thrR != 0
+            emitStoreRegToBP64(thrR, cgErrSlotOff)
+            freeReg(thrR)
+        else
+            emitStoreToBP64(cgErrSlotOff)
+        end
+        if cgTryN > 0
+            emitJmp(cgTryLbl[cgTryN - 1])
+        else
+            if cgFuncEndLabel >= 0
+                emitJmp(cgFuncEndLabel)
+            end
+        end
+        cgRegsUsed = 0
+        return 0
+    end
+
+    # try/catch: тело try выполняется; catch-метка достижима только через
+    # throw — там ошибка читается из слота и сохраняется в переменную
+    # обработчика (его первый параметр), затем обработчик вызывается.
+    if st == N_TRY
+        var tryCatch: int = newLabel()
+        var tryEnd: int = newLabel()
+        if cgTryN < 64
+            cgTryLbl[cgTryN] = tryCatch
+            cgTryN = cgTryN + 1
+        end
+        cgEmitBlock(cgF(s, 0), cgF(s, 1))
+        if cgTryN > 0
+            cgTryN = cgTryN - 1
+        end
+        emitJmp(tryEnd)
+        emitLabel(tryCatch)
+        var hFid: int = cgF(s, 2)
+        if hFid != 0 && cgErrSlotOff != 0
+            # rdi = первый аргумент (ошибка) для обработчика catch
+            emitLoadRegFromBP64(7, cgErrSlotOff)
+            emit8(0xE8)
+            cgPushCallFix(cgCodeLen, cgF(hFid, 0))
+            emit32(0)
+            cgRegsUsed = 1
+            cgXmmUsed = 0
+        end
+        emitLabel(tryEnd)
+        return 0
+    end
+
     # Неизвестный стейтмент: C++ билдер сюда не доходит (все виды покрыты).
     cgErrSet("emitStmt: statement kind is not ported to codegen.z yet")
     return -1
@@ -12926,6 +12987,10 @@ func cgDetectNetworkStmt(s: int)
         cgDetectNetworkExprUsage(cgF(s, 2))
         cgDetectNetworkExprUsage(cgF(s, 3))
         cgDetectNetworkBlock(cgF(s, 4), cgF(s, 5))
+    else if t == N_THROW
+        cgDetectNetworkExprUsage(cgF(s, 0))
+    else if t == N_TRY
+        cgDetectNetworkBlock(cgF(s, 0), cgF(s, 1))
     end
 end
 
@@ -13039,6 +13104,10 @@ func cgDetectSoundStmt(s: int)
         cgDetectSoundExprUsage(cgF(s, 2))
         cgDetectSoundExprUsage(cgF(s, 3))
         cgDetectSoundBlock(cgF(s, 4), cgF(s, 5))
+    else if t == N_THROW
+        cgDetectSoundExprUsage(cgF(s, 0))
+    else if t == N_TRY
+        cgDetectSoundBlock(cgF(s, 0), cgF(s, 1))
     end
 end
 
@@ -13157,6 +13226,10 @@ func cgDetectTlsStmt(s: int)
         cgDetectTlsExprUsage(cgF(s, 2))
         cgDetectTlsExprUsage(cgF(s, 3))
         cgDetectTlsBlock(cgF(s, 4), cgF(s, 5))
+    else if t == N_THROW
+        cgDetectTlsExprUsage(cgF(s, 0))
+    else if t == N_TRY
+        cgDetectTlsBlock(cgF(s, 0), cgF(s, 1))
     end
 end
 
@@ -13275,6 +13348,10 @@ func cgDetectJsStmt(s: int)
         cgDetectJsExprUsage(cgF(s, 2))
         cgDetectJsExprUsage(cgF(s, 3))
         cgDetectJsBlock(cgF(s, 4), cgF(s, 5))
+    else if t == N_THROW
+        cgDetectJsExprUsage(cgF(s, 0))
+    else if t == N_TRY
+        cgDetectJsBlock(cgF(s, 0), cgF(s, 1))
     end
 end
 
@@ -13393,6 +13470,10 @@ func cgDetectDisasmStmt(s: int)
         cgDetectDisasmExprUsage(cgF(s, 2))
         cgDetectDisasmExprUsage(cgF(s, 3))
         cgDetectDisasmBlock(cgF(s, 4), cgF(s, 5))
+    else if t == N_THROW
+        cgDetectDisasmExprUsage(cgF(s, 0))
+    else if t == N_TRY
+        cgDetectDisasmBlock(cgF(s, 0), cgF(s, 1))
     end
 end
 
@@ -13510,6 +13591,10 @@ func cgDetectHttpDlStmt(s: int)
         cgDetectHttpDlExprUsage(cgF(s, 2))
         cgDetectHttpDlExprUsage(cgF(s, 3))
         cgDetectHttpDlBlock(cgF(s, 4), cgF(s, 5))
+    else if t == N_THROW
+        cgDetectHttpDlExprUsage(cgF(s, 0))
+    else if t == N_TRY
+        cgDetectHttpDlBlock(cgF(s, 0), cgF(s, 1))
     end
 end
 
@@ -14662,6 +14747,10 @@ func cgDetectWLStmt(s: int)
         cgDetectWLExpr(cgF(s, 2))
         cgDetectWLExpr(cgF(s, 3))
         cgDetectWLBlock(cgF(s, 4), cgF(s, 5))
+    else if t == N_THROW
+        cgDetectWLExpr(cgF(s, 0))
+    else if t == N_TRY
+        cgDetectWLBlock(cgF(s, 0), cgF(s, 1))
     end
 end
 

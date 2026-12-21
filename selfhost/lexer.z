@@ -97,6 +97,9 @@ const TAt: int = 80
 const TNewline: int = 81
 const TEof: int = 82
 const TError: int = 83
+const TTry: int = 84
+const TCatch: int = 85
+const TThrow: int = 86
 
 # Порог подобран под сборку одним объектом: в parseobj сплайсятся лексер +
 # ast + парсер (~6-7k строк), это десятки тысяч токенов. 8192 не хватало.
@@ -579,6 +582,9 @@ func lxKeyword(p: int, n: int) -> int
         return -1
     end
     if n == 3
+        if strEqN(p, n, "try") == 1
+            return TTry
+        end
         if strEqN(p, n, "var") == 1
             return TVar
         end
@@ -654,6 +660,12 @@ func lxKeyword(p: int, n: int) -> int
         return -1
     end
     if n == 5
+        if strEqN(p, n, "catch") == 1
+            return TCatch
+        end
+        if strEqN(p, n, "throw") == 1
+            return TThrow
+        end
         if strEqN(p, n, "const") == 1
             return TConst
         end

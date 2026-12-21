@@ -77,6 +77,8 @@ const BF_N_BREAK: int = 21
 const BF_N_CONTINUE: int = 22
 const BF_N_ASM: int = 23
 const BF_N_FOR: int = 24
+const BF_N_TRY: int = 25
+const BF_N_THROW: int = 26
 const BF_N_FUNC: int = 101
 const BF_N_STRUCT: int = 102
 const BF_N_CLASS: int = 103
@@ -4100,6 +4102,17 @@ func walkStmt(s: int)
     end
     if t == BF_N_SWITCH
         walkSwitch(s)
+        return
+    end
+    if t == BF_N_THROW
+        if bfF(s, 0) != 0
+            walkExpr(bfF(s, 0), 0)
+        end
+        gUnreachable = 1
+        return
+    end
+    if t == BF_N_TRY
+        walkBlock(bfF(s, 0), bfF(s, 1))
         return
     end
 end

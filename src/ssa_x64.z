@@ -2181,6 +2181,22 @@ func ssixEmitPhiMoves(b: int, s: int) -> int
     return 0
 end
 
+# Вызов (SSIR_CALL/SSIR_BCALL) затирает caller-saved пуловые регистры
+# (все цвета, кроме rbx): перед вызовом живые через вызов цветные значения
+# фиксируются в слотах фрейма и сбрасывают цвет — после вызова они читаются
+# из слота. Без этого локальные переменные терялись после первого print().
+func ssixSpillLiveAcrossCall()
+    var k: int = 0
+    while k < ssixColValN
+        var v: int = ssixColVal[k]
+        if ssixColG[v] != 0 && ssixColLast[v] > ssixCurSeq
+            emitStoreRegToBP64(ssixColG[v], ssixValOff(v))
+            ssixColG[v] = 0
+        end
+        k = k + 1
+    end
+end
+
 func ssixEmitInst(b: int, i: int) -> int
     ssixCurSeq = ssixSeq[i]
     var op: int = ssirOp[i]
@@ -2701,6 +2717,7 @@ func ssixEmitInst(b: int, i: int) -> int
         return 0
     end
     if op == SSIR_BCALL
+        ssixSpillLiveAcrossCall()
         var bc: int = ssirId[i]
         if bc == SSIR_B_EXIT
             var r: int = ssixGpGet(ssixArgVal[0])
@@ -2777,6 +2794,7 @@ func ssixEmitInst(b: int, i: int) -> int
         return 0
     end
     if op == SSIR_CALL
+        ssixSpillLiveAcrossCall()
         var cfi: int = ssirId[i]
         var argc: int = ssirB[i]
         var k2: int = 0

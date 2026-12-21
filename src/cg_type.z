@@ -427,6 +427,13 @@ var cgParamBytes: int = 0
 var cgSpillArea: int = 0
 var cgFrameSize: int = 0
 
+# try/catch: слот ошибки текущей функции (смещение от rbp, 0 = слота нет) и
+# стек меток catch для вложенных try. Слот резервируется в cgAllocStmts,
+# когда в теле есть throw/try (размер кадра «угадывается» заранее).
+var cgErrSlotOff: int = 0
+var cgTryLbl: [64]int
+var cgTryN: int = 0
+
 # Port of Codegen::allocateBlockVars: reserve one frame slot per local
 # declaration, in declaration order, recursing into nested blocks. `start`/`len`
 # is a side list of statement node ids (there is no Block node in ZAST — a
@@ -500,6 +507,15 @@ func cgAllocStmts(start: int, len: int)
                     cgAllocStmts(cgSide(cs + j + 1), cgSide(cs + j + 2))
                     j = j + 3
                 end
+            else if t == N_THROW || t == N_TRY
+                # try/catch: один квадрат слота под ошибку на функцию
+                if cgErrSlotOff == 0
+                    cgLocals = cgLocals + 8
+                    cgErrSlotOff = -cgLocals
+                end
+                if t == N_TRY
+                    cgAllocStmts(cgF(sid, 0), cgF(sid, 1))
+                end
             end
         end
         i = i + 1
@@ -522,6 +538,8 @@ var cgFuncEndLabel: int = -1
 # body's locals, then reserve the spill area. Returns 0 on ok.
 func cgSetupFunc(fid: int) -> int
     cgVarClear()
+    cgErrSlotOff = 0
+    cgTryN = 0
     # emitFunction (codegen.cpp:7657) re-registers the globals right after
     # clearing varInfos and BEFORE laying out the params — keep that order.
     cgPopulateGlobalVarInfos()

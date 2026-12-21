@@ -1466,6 +1466,14 @@ func oFoldStmt(sid: int)
         oFoldBlock(a + 24, a + 28)
         return
     end
+    if t == N_THROW
+        oFoldExpr(a + 8)
+        return
+    end
+    if t == N_TRY
+        oFoldBlock(a + 8, a + 12)
+        return
+    end
 end
 
 func oFoldBlock(sa: int, la: int)
@@ -4673,6 +4681,20 @@ func oCollectFuncRefsS(sid: int)
         oCollectFuncRefsE(azGet(sid, 2))
         oCollectFuncRefsE(azGet(sid, 3))
         oCollectFuncRefsBlock(azGet(sid, 4), azGet(sid, 5))
+        return
+    end
+    if t == N_THROW
+        oCollectFuncRefsE(azGet(sid, 0))
+        return
+    end
+    if t == N_TRY
+        # catch-обработчик (f2) вызывается из сгенерированного codegen'ом
+        # кода — для DCE он жив, как будто вызывается отсюда явно.
+        oCollectFuncRefsBlock(azGet(sid, 0), azGet(sid, 1))
+        var hfn: int = azGet(sid, 2)
+        if hfn != 0
+            oRefAdd(azGet(hfn, 0))
+        end
         return
     end
 end

@@ -1780,6 +1780,114 @@ func parseFor() -> int
     return id
 end
 
+# ---------- try/catch ----------
+# try-секция: стейтменты и объявления функций (неймспейс — функции можно
+# объявлять даже внутри функции) до ключевого слова 'catch'. catch-секция:
+# функции-обработчики; их первый параметр получает пойманную ошибку.
+func parseTry() -> int
+    adv()
+    var id: int = azNew(N_TRY, pkLine())
+    azListBegin()
+    while check(TCatch) == 0 && check(TEof) == 0 && check(TEnd) == 0 && check(TElse) == 0
+        if check(TNewline) == 1
+            adv()
+            continue
+        end
+        if check(TFunc) == 1
+            var fid: int = parseFunction()
+            if gPErr != 0
+                return 0
+            end
+            var dupf: int = 0
+            var fname: int = azGet(fid, 0)
+            var dfi: int = 0
+            while dfi < gFuncN
+                if azStrEq(azGet(gFuncIds[dfi], 0), fname) == 1
+                    dupf = 1
+                end
+                dfi = dfi + 1
+            end
+            if dupf == 1
+                ethrowS("Duplicate function '", fname, "'")
+                return 0
+            end
+            azAddFunc(fid)
+            continue
+        end
+        var s: int = parseStatement()
+        if gPErr != 0
+            return 0
+        end
+        azListPush(s)
+    end
+    azListEnd()
+    azSet(id, 0, gLStart)
+    azSet(id, 1, gLLen)
+    if check(TCatch) == 0
+        ethrowLit("Expected 'catch' after try")
+        return 0
+    end
+    adv()
+    azListBegin()
+    var firstCatch: int = 0
+    while check(TEof) == 0 && check(TEnd) == 0 && check(TElse) == 0
+        if check(TNewline) == 1
+            adv()
+            continue
+        end
+        if check(TFunc) == 0
+            break
+        end
+        var cid: int = parseFunction()
+        if gPErr != 0
+            return 0
+        end
+        var dupc: int = 0
+        var cname: int = azGet(cid, 0)
+        var cfi: int = 0
+        while cfi < gFuncN
+            if azStrEq(azGet(gFuncIds[cfi], 0), cname) == 1
+                dupc = 1
+            end
+            cfi = cfi + 1
+        end
+        if dupc == 1
+            ethrowS("Duplicate function '", cname, "'")
+            return 0
+        end
+        azAddFunc(cid)
+        if firstCatch == 0
+            firstCatch = cid
+        end
+        azListPush(cid)
+    end
+    azListEnd()
+    azSet(id, 2, firstCatch)
+    azSet(id, 3, gLStart)
+    azSet(id, 4, gLLen)
+    return id
+end
+
+func parseThrow() -> int
+    adv()
+    var id: int = azNew(N_THROW, pkLine())
+    if consume(TLParen, "Expected '(' after throw") == 0
+        return 0
+    end
+    var ex: int = parseExpression()
+    if gPErr != 0
+        return 0
+    end
+    if consume(TRParen, "Expected ')' after throw expression") == 0
+        return 0
+    end
+    azSet(id, 0, ex)
+    if check(TNewline) == 1
+        adv()
+    end
+    return id
+end
+
 func parseAsmStmt() -> int
     var word: int = 0
     if check(TAsm) == 1
@@ -1880,6 +1988,12 @@ end
 
 # ---------- statement ----------
 func parseStatementImpl() -> int
+    if check(TTry) == 1
+        return parseTry()
+    end
+    if check(TThrow) == 1
+        return parseThrow()
+    end
     if check(TVar) == 1 || check(TLet) == 1 || check(TConst) == 1
         return parseVarDecl()
     end

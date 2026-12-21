@@ -723,6 +723,10 @@ func cgDetectShaderStmt(s: int)
         cgDetectShaderExpr(cgF(s, 2))
         cgDetectShaderExpr(cgF(s, 3))
         cgDetectShaderBlock(cgF(s, 4), cgF(s, 5))
+    else if t == N_THROW
+        cgDetectShaderExpr(cgF(s, 0))
+    else if t == N_TRY
+        cgDetectShaderBlock(cgF(s, 0), cgF(s, 1))
     end
 end
 

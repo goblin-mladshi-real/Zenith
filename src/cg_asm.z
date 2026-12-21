@@ -193,6 +193,13 @@ func cgAsmValStmt(s: int)
         end
         return
     end
+    if t == N_THROW
+        return
+    end
+    if t == N_TRY
+        cgAsmValBlock(cgF(s, 0), cgF(s, 1))
+        return
+    end
 end
 
 # validateAsmWidths(prog): все функции в порядке объявления, тела целиком
