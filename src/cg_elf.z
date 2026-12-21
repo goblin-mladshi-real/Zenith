@@ -4772,6 +4772,21 @@ func cgElfPatchDisp(at: int, target: int)
 end
 
 # codegen_elf.cpp:631..1017
+# cgDataAllZero: cgData contains only zero bytes (or is empty) -> 1.
+# A zero .data does not occupy file space (like .bss in SHT_NOBITS);
+# without this the generated ELF is padded with zeros (zenith: 235 MB
+# of zeros when the real code is ~3 MB).
+func cgDataAllZero() -> int
+    var i: int = 0
+    while i < cgDataLen
+        if peek8(cgData + i) != 0
+            return 0
+        end
+        i = i + 1
+    end
+    return 1
+end
+
 func cgBuildELF()
     cgCheckFixupOverlaps()
     if cgHasErr() != 0
@@ -4837,6 +4852,13 @@ func cgBuildELF()
     var relaVA: int = 0
     var hashVA: int = 0
     var dataSize: int = cgDataLen
+    # Zeroing the FILE size is only safe without a dynamic blob: PT_LOAD2
+    # maps file[dataOff + i] linearly onto VA[cgDataRVA + i], so a dyn blob
+    # written at dataOff would land on top of the .data globals. cgGotN == 0
+    # implies dynBlobSize == 0 (the blob is built only under `if cgGotN > 0`).
+    if cgDataAllZero() == 1 && cgGotN == 0
+        dataSize = 0
+    end
 
     if cgGotN > 0
         cgElW = 0
@@ -5047,7 +5069,7 @@ func cgBuildELF()
     end
 
     # ---- heapAreaRVA -> .bss (:824..836) ----
-    var rawDataEnd: int = cgDataRVA + dataSize + dynBlobSize
+    var rawDataEnd: int = cgDataRVA + cgDataLen + dynBlobSize
     var bssRVA: int = cgAlignUp(rawDataEnd, 4096)
     if cgHeapAreaRVA != bssRVA
         var delta: int = bssRVA - cgHeapAreaRVA
@@ -5122,7 +5144,7 @@ func cgBuildELF()
     var rdataOff: int = cgAlignUp(textOff + textSize, 4096)
     var dataOff: int = cgAlignUp(rdataOff + rdataSize, 4096)
     var dynOff: int = dataOff + dataSize
-    var bssVA: int = cgAlignUp(cgDataRVA + dataSize + dynBlobSize, 4096)
+    var bssVA: int = cgAlignUp(cgDataRVA + cgDataLen + dynBlobSize, 4096)
     var codeEndVA: int = cgAlignUp(cgRdataRVA + rdataSize, 4096)
 
     # ---- ELF header (:943..966) ----
@@ -5370,6 +5392,9 @@ func cgBuildELFLib()
         i = i + 1
     end
     var dataSize: int = cgDataLen
+    # No cgDataAllZero() short-circuit here: cgBuildELFLib always emits a
+    # dynamic blob, whose file offset (dataOff + dataSize) must stay congruent
+    # with cgDataRVA + dataSize in the PT_LOAD mapping.
 
     # ---- .dynstr / .dynsym / .rela / .hash ----
     var dynBlobSize: int = 0
@@ -5555,7 +5580,7 @@ func cgBuildELFLib()
     hashVA = baseVA + hashOff
 
     # ---- heapAreaRVA -> .bss (:1223..1233) ----
-    var rawDataEnd: int = cgDataRVA + dataSize + dynBlobSize
+    var rawDataEnd: int = cgDataRVA + cgDataLen + dynBlobSize
     var bssRVA: int = cgAlignUp(rawDataEnd, 4096)
     if cgHeapAreaRVA != bssRVA
         var delta: int = bssRVA - cgHeapAreaRVA
@@ -5610,7 +5635,7 @@ func cgBuildELFLib()
     var rdataOff: int = cgAlignUp(textOff + textSize, 4096)
     var dataOff: int = cgAlignUp(rdataOff + rdataSize, 4096)
     var dynOff: int = dataOff + dataSize
-    var bssVA: int = cgAlignUp(cgDataRVA + dataSize + dynBlobSize, 4096)
+    var bssVA: int = cgAlignUp(cgDataRVA + cgDataLen + dynBlobSize, 4096)
     var codeEndVA: int = cgAlignUp(cgRdataRVA + rdataSize, 4096)
 
     # ---- ELF header (ET_DYN, e_entry = 0) ----
@@ -6471,24 +6496,119 @@ func cgBuildKO()
     cgImgPadTo(shdrOff)
 
     # ---- section headers (:651..664) ----
-    cgKoShdr(0, 0, 0, 0, 0, 0, 0, 0, 0)
+    # cgKoShdr (one call for all 9 fields) lost the info parameter: the
+    # body received (link, align, entsize) instead of
+    # (link, info, align, entsize). Write the 64-byte Shdr explicitly:
+    # sh_name, sh_type, sh_flags, sh_addr=0, sh_offset, sh_size,
+    # sh_link, sh_info, sh_addralign, sh_entsize.
     var textFlags: int = CG_SHF_ALLOC + CG_SHF_EXECINSTR
     if blobText != 0
         textFlags = textFlags + CG_SHF_WRITE
     end
-    cgKoShdr(secNameOff[1], CG_SHT_PROGBITS, textFlags, shOff[1], shSize[1], 0, 0, 16, 0)
-    cgKoShdr(secNameOff[2], CG_SHT_PROGBITS, CG_SHF_ALLOC + CG_SHF_MERGE + CG_SHF_STRINGS, shOff[2], shSize[2], 0, 0, 1, 0)
-    cgKoShdr(secNameOff[3], CG_SHT_PROGBITS, CG_SHF_ALLOC, shOff[3], shSize[3], 0, 0, 1, 0)
     var dataSht: int = CG_SHT_PROGBITS
     if dataNoBits != 0
         dataSht = CG_SHT_NOBITS
     end
-    cgKoShdr(secNameOff[4], dataSht, CG_SHF_WRITE + CG_SHF_ALLOC, shOff[4], shSize[4], 0, 0, 8, 0)
-    cgKoShdr(secNameOff[5], CG_SHT_SYMTAB, 0, shOff[5], shSize[5], 6, cgKoFirstGlobal, 8, 24)
-    cgKoShdr(secNameOff[6], CG_SHT_STRTAB, 0, shOff[6], shSize[6], 0, 0, 1, 0)
-    cgKoShdr(secNameOff[7], CG_SHT_STRTAB, 0, shOff[7], shSize[7], 0, 0, 1, 0)
-    cgKoShdr(secNameOff[8], CG_SHT_RELA, 0, shOff[8], shSize[8], 5, 1, 8, 24)
-    cgKoShdr(secNameOff[9], CG_SHT_PROGBITS, 0, shOff[9], 0, 0, 0, 1, 0)
+    cgImgPut32(0)
+    cgImgPut32(0)
+    cgImgPut64(0)
+    cgImgPut64(0)
+    cgImgPut64(0)
+    cgImgPut64(0)
+    cgImgPut32(0)
+    cgImgPut32(0)
+    cgImgPut64(0)
+    cgImgPut64(0)
+    cgImgPut32(secNameOff[1])
+    cgImgPut32(CG_SHT_PROGBITS)
+    cgImgPut64(textFlags)
+    cgImgPut64(0)
+    cgImgPut64(shOff[1])
+    cgImgPut64(shSize[1])
+    cgImgPut32(0)
+    cgImgPut32(0)
+    cgImgPut64(16)
+    cgImgPut64(0)
+    cgImgPut32(secNameOff[2])
+    cgImgPut32(CG_SHT_PROGBITS)
+    cgImgPut64(CG_SHF_ALLOC + CG_SHF_MERGE + CG_SHF_STRINGS)
+    cgImgPut64(0)
+    cgImgPut64(shOff[2])
+    cgImgPut64(shSize[2])
+    cgImgPut32(0)
+    cgImgPut32(0)
+    cgImgPut64(1)
+    cgImgPut64(0)
+    cgImgPut32(secNameOff[3])
+    cgImgPut32(CG_SHT_PROGBITS)
+    cgImgPut64(CG_SHF_ALLOC)
+    cgImgPut64(0)
+    cgImgPut64(shOff[3])
+    cgImgPut64(shSize[3])
+    cgImgPut32(0)
+    cgImgPut32(0)
+    cgImgPut64(1)
+    cgImgPut64(0)
+    cgImgPut32(secNameOff[4])
+    cgImgPut32(dataSht)
+    cgImgPut64(CG_SHF_WRITE + CG_SHF_ALLOC)
+    cgImgPut64(0)
+    cgImgPut64(shOff[4])
+    cgImgPut64(shSize[4])
+    cgImgPut32(0)
+    cgImgPut32(0)
+    cgImgPut64(8)
+    cgImgPut64(0)
+    cgImgPut32(secNameOff[5])
+    cgImgPut32(CG_SHT_SYMTAB)
+    cgImgPut64(0)
+    cgImgPut64(0)
+    cgImgPut64(shOff[5])
+    cgImgPut64(shSize[5])
+    cgImgPut32(6)
+    cgImgPut32(cgKoFirstGlobal)
+    cgImgPut64(8)
+    cgImgPut64(24)
+    cgImgPut32(secNameOff[6])
+    cgImgPut32(CG_SHT_STRTAB)
+    cgImgPut64(0)
+    cgImgPut64(0)
+    cgImgPut64(shOff[6])
+    cgImgPut64(shSize[6])
+    cgImgPut32(0)
+    cgImgPut32(0)
+    cgImgPut64(1)
+    cgImgPut64(0)
+    cgImgPut32(secNameOff[7])
+    cgImgPut32(CG_SHT_STRTAB)
+    cgImgPut64(0)
+    cgImgPut64(0)
+    cgImgPut64(shOff[7])
+    cgImgPut64(shSize[7])
+    cgImgPut32(0)
+    cgImgPut32(0)
+    cgImgPut64(1)
+    cgImgPut64(0)
+    cgImgPut32(secNameOff[8])
+    cgImgPut32(CG_SHT_RELA)
+    cgImgPut64(0)
+    cgImgPut64(0)
+    cgImgPut64(shOff[8])
+    cgImgPut64(shSize[8])
+    cgImgPut32(5)
+    cgImgPut32(1)
+    cgImgPut64(8)
+    cgImgPut64(24)
+    cgImgPut32(secNameOff[9])
+    cgImgPut32(CG_SHT_PROGBITS)
+    cgImgPut64(0)
+    cgImgPut64(0)
+    cgImgPut64(shOff[9])
+    cgImgPut64(0)
+    cgImgPut32(0)
+    cgImgPut32(0)
+    cgImgPut64(1)
+    cgImgPut64(0)
     # --obj: ET_REL и есть результат; driver-режим в C++ дальше гоняет
     # modpost/gcc/ld -r (shell), в cgImg контейнер уже готов.
 end

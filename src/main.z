@@ -236,6 +236,13 @@ func mConfigure(flags: int, archOpt: int) -> int
             return 1
         end
     end
+    if flags & CFG_KO != 0
+        gProgKo = 1
+        if pAppType() != 8
+            eprintln("Error: --ko emits a Linux ELF kernel module; the source must be 'app linux' or 'app console' on a Linux host.")
+            return 1
+        end
+    end
     gProgArch = 0
     if mSLen(archOpt) > 0
         if zpEqLit(archOpt, mSLen(archOpt), "32bit") == 1
@@ -257,6 +264,61 @@ func mConfigure(flags: int, archOpt: int) -> int
             return 1
         end
     end
+    return 0
+end
+
+# --ko: cgBuildKO() left an ET_REL driver object in cgImg - insmod cannot
+# load it as-is. Ship it through tools/build_ko.sh (modpost -> gcc .mod.c ->
+# gcc module-common.c -> ld -r via arch/x86/module.lds), which produces the
+# final loadable .ko at outPath. Returns 0 on success, 1 on failure.
+func mKoPipeline(outPath: int, exeDir: int) -> int
+    # mkExt() returns the shared gTmp buffer: copy the temp .o path out
+    # before gTmp is reused below.
+    var tmpObj: int = alloc(4096)
+    sSet(tmpObj, mkExt(outPath, ".o"))
+    if zWriteFile(tmpObj, cgImg, cgImgLen) != 0
+        eprint("Error: cannot write '")
+        eprint(tmpObj)
+        eprintln("'")
+        return 1
+    end
+
+    # build_ko.sh lives in tools/ beside the binary (installed layout) or in
+    # the source tree cwd; prefer the one beside the binary, fall back to cwd.
+    var script: int = alloc(4096)
+    if exeDir != 0
+        sSet(script, exeDir)
+        sAdd(script, "/tools/build_ko.sh")
+    else
+        sSet(script, "tools/build_ko.sh")
+    end
+    if zExists(script) == 0
+        sSet(script, "tools/build_ko.sh")
+    end
+    if zExists(script) == 0
+        eprintln("Error: tools/build_ko.sh not found (needed for --ko)")
+        zRemove(tmpObj)
+        return 1
+    end
+
+    var args: [4]int
+    args[0] = script
+    args[1] = tmpObj
+    args[2] = outPath
+    args[3] = 0
+    # zLaunch (not zLaunchQuiet): modpost/gcc/ld diagnostics must be visible.
+    var rc: int = zWait(zLaunch(&args))
+    if rc != 0
+        sSet(&gMsg, "Error: build_ko.sh failed (exit ")
+        sAddInt(&gMsg, rc)
+        sAdd(&gMsg, "); a kernel build tree is required in /lib/modules/<uname -r>/build")
+        eprintln(&gMsg)
+        eprint("  temp object kept at '")
+        eprint(tmpObj)
+        eprintln("'")
+        return 1
+    end
+    zRemove(tmpObj)
     return 0
 end
 
@@ -314,7 +376,14 @@ func mCodegen(outPath: int, exeDir: int, isoPath: int, flags: int) -> int
             return 1
         end
     end
-    if zWriteFile(outPath, cgImg, cgImgLen) != 0
+    # --ko: the image in cgImg is an ET_REL driver object; the loadable .ko
+    # is produced by the modpost pipeline. Plain --obj (cgObjOutput) keeps the
+    # direct write below.
+    if cgKoDriverFlag == 1 && cgObjOutput == 0
+        if mKoPipeline(outPath, exeDir) != 0
+            return 1
+        end
+    else if zWriteFile(outPath, cgImg, cgImgLen) != 0
         eprint("Error: cannot write '")
         eprint(outPath)
         eprintln("'")
@@ -347,6 +416,7 @@ end
 const CFG_OBJ: int = 1
 const CFG_LIB: int = 2
 const CFG_NO_MAIN: int = 4
+const CFG_KO: int = 8
 
 # zffi_codegen flags
 const CG_DEBUG: int = 1
@@ -3652,6 +3722,7 @@ func main(argc: int, argv: int) -> int
     var isoMode: int = 0
     var noOpt: int = 0
     var objMode: int = 0
+    var koMode: int = 0
     var debugInfo: int = 0
     var watchMode: int = 0
     var ccMode: int = 0
@@ -3684,6 +3755,8 @@ func main(argc: int, argv: int) -> int
             noOpt = 1
         else if sEq(a, "--obj")
             objMode = 1
+        else if sEq(a, "--ko")
+            koMode = 1
         else if sEq(a, "-g") || sEq(a, "--debug")
             debugInfo = 1
         else if sEq(a, "-0r") || sEq(a, "--0r")
@@ -3939,10 +4012,18 @@ func main(argc: int, argv: int) -> int
         return 1
     end
 
+    if objMode == 1 && koMode == 1
+        eprintln("Error: --obj and --ko are mutually exclusive")
+        return 1
+    end
+
     # ---- configuration: arch / app validation / object mode ----
     var cfgFlags: int = 0
     if objMode == 1
         cfgFlags = cfgFlags + CFG_OBJ
+    end
+    if koMode == 1
+        cfgFlags = cfgFlags + CFG_KO
     end
     if libMode == 1
         cfgFlags = cfgFlags + CFG_LIB
