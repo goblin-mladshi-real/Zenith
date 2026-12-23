@@ -1982,7 +1982,7 @@ func ssixEmitFn(fi: int) -> int
     ssixColPass(fi)
     ssixAvMapDetect(fi)
     var frameSize: int = ssixFrameSize()
-    cgFuncOffsetPut(cgF(fid, 0), cgCodeLen)
+    cgFuncOffsetPut(cgFuncSym(fid), cgCodeLen)
     cgSetupFunc(fid)
     cgRegsUsed = 0
     cgXmmUsed = 0
@@ -2813,7 +2813,7 @@ func ssixEmitInst(b: int, i: int) -> int
             k2 = k2 + 1
         end
         emit8(0xE8)
-        cgPushCallFix(cgCodeLen, ssirFnName[cfi])
+        cgPushCallFix(cgCodeLen, ssirFnSym[cfi])
         emit32(0)
         var dst: int = ssirDst[i]
         if ssirFnRet[cfi] != SSIR_T_VOID

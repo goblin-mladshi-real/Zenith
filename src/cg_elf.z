@@ -1377,7 +1377,7 @@ func cgEmitLinuxEntryPoint()
             if fid != 0
                 if cgTag(fid) == N_FUNC
                     if cgF(fid, 11) == 0
-                        entry = cgF(fid, 0)
+                        entry = cgFuncSym(fid)
                         done = 1
                     end
                 end
@@ -4373,7 +4373,7 @@ func cgFirstUserFuncName() -> int
         if fid != 0
             if cgTag(fid) == N_FUNC
                 if cgF(fid, 11) == 0
-                    return cgF(fid, 0)
+                    return cgFuncSym(fid)
                 end
             end
         end
@@ -5305,7 +5305,7 @@ func cgCollectExportEntries()
             if cgTag(fid) == N_FUNC
                 if cgF(fid, 11) == 0
                     if cgExportN < 4096
-                        var nm: int = cgF(fid, 0)
+                        var nm: int = cgFuncSym(fid)
                         var off: int = cgFuncOffsetFind(nm)
                         if off < 0
                             off = 0
@@ -6015,7 +6015,7 @@ func cgBuildKO()
             if cgTag(fid) == N_FUNC
                 if cgF(fid, 11) == 0
                     if emittedN < 4096
-                        emitted[emittedN] = cgF(fid, 0)
+                        emitted[emittedN] = cgFuncSym(fid)
                         emittedN = emittedN + 1
                     end
                 end

@@ -544,6 +544,7 @@ func cgX32AddrIdent(nm: int)
     var vi: int = cgVarFind(nm)
     if vi < 0
         if cgIsUserFunc(nm) == 1
+            cgRefAmbig(nm)
             emit8(0xB8)
             cgPushFuncRef(cgCodeLen, nm)
             emit32(0)
@@ -715,6 +716,7 @@ func cgX32Expr(e: int) -> int
         var vi: int = cgVarFind(nm)
         if vi < 0
             if cgIsUserFunc(nm) == 1
+                cgRefAmbig(nm)
                 emit8(0xB8)
                 cgPushFuncRef(cgCodeLen, nm)
                 emit32(0)
@@ -1397,11 +1399,15 @@ func cgX32Call(c: int)
         return
     end
 
-    if cgIsUserFunc(name) == 0
+    var chosen32: int = cgPickFunc(name, argc, c)
+    if chosen32 == 0
+        return
+    end
+    if chosen32 < 0 || cgF(chosen32, 11) == 1
         cgErrSet("call to undefined function")
         return
     end
-    var callee: int = x32FuncByName(name)
+    var callee: int = chosen32
 
     var ai: int = argc - 1
     while ai >= 0
@@ -1410,7 +1416,7 @@ func cgX32Call(c: int)
         ai = ai - 1
     end
     emit8(0xE8)
-    cgPushCallFix(cgCodeLen, name)
+    cgPushCallFix(cgCodeLen, cgFuncSym(chosen32))
     emit32(0)
     if argc > 0
         var nb2: int = argc * 4
@@ -3188,7 +3194,7 @@ func cgX32Function(fid: int) -> int
     if cgF(fid, 11) != 0
         return 0
     end
-    cgFuncOffsetPut(cgF(fid, 0), cgCodeLen)
+    cgFuncOffsetPut(cgFuncSym(fid), cgCodeLen)
     x32SetupFunc(fid)
 
     var frame: int = ((cgLocals + 15) / 16) * 16
@@ -3280,7 +3286,7 @@ func cgX32Entry()
         while i < fl
             var fid: int = cgSide(fs + i)
             if cgTag(fid) == N_FUNC && cgF(fid, 11) == 0
-                entryName = cgF(fid, 0)
+                entryName = cgFuncSym(fid)
                 break
             end
             i = i + 1

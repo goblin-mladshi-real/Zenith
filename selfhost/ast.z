@@ -679,6 +679,152 @@ func azPutIdList(n: int, get: int) -> int
     return 1
 end
 
+# ===================== перегрузки функций =====================
+#
+# Одно и то же имя с РАЗНЫМИ параметрами — легальная перегрузка; полный
+# дубликат (имя + типы параметров) остаётся ошибкой. N_FUNC f13 хранит
+# символ такой функции (0 = обычное имя f0, ничего не меняется).
+# Формула символа: "Z" + имя + 4 hex-цифры (16 бит FNV-1a от имени и типов
+# параметров); при коллизии к суффиксу дописывается hex4 счётчика, пока имя
+# не станет уникальным среди всех объявлений функций.
+
+# одинаковые ли сигнатуры у двух функций (имя + типы параметров).
+# Список параметров f2 = nparams*7 слов: на каждый параметр [имя, 6 слов типа],
+# имена параметров в сравнении НЕ участвуют (foo(a: int) == foo(b: int)).
+func azFuncSigEq(a: int, b: int) -> int
+    if azStrEq(azGet(a, 0), azGet(b, 0)) == 0
+        return 0
+    end
+    var la: int = azGet(a, 2)
+    if la != azGet(b, 2)
+        return 0
+    end
+    var pa: int = azGet(a, 1)
+    var pb: int = azGet(b, 1)
+    var i: int = 0
+    while i < la
+        var ra: int = i % 7
+        if ra != 0
+            if peek32(gSideBase + (pa + i) * 4) != peek32(gSideBase + (pb + i) * 4)
+                return 0
+            end
+        end
+        i = i + 1
+    end
+    return 1
+end
+
+# FNV-1a (32 бит) по байтам; h — начальное/продолжаемое состояние
+func azFnv32(p: int, n: int, h: int) -> int
+    var i: int = 0
+    while i < n
+        h = ((h ^ peek8(p + i)) * 16777619) & 0xFFFFFFFF
+        i = i + 1
+    end
+    return h
+end
+
+# 16 бит от имени функции + слов ТИПОВ параметров (имена параметров — нет)
+func azSigHash16(fid: int) -> int
+    var h: int = 2166136261
+    var nm: int = azGet(fid, 0)
+    h = azFnv32(azStrPtr(nm), azStrLen(nm), h)
+    var ps: int = azGet(fid, 1)
+    var pl: int = azGet(fid, 2)
+    var i: int = 0
+    while i < pl
+        if i % 7 != 0
+            h = azFnv32(gSideBase + (ps + i) * 4, 4, h)
+        end
+        i = i + 1
+    end
+    return h & 0xFFFF
+end
+
+# 4 hex-цифры младших 16 бит v в buf (NUL не пишем), возвращает 4
+func azHex4(v: int, buf: int) -> int
+    var hx: int = "0123456789abcdef"
+    poke8(buf + 0, peek8(hx + ((v >> 12) & 15)))
+    poke8(buf + 1, peek8(hx + ((v >> 8) & 15)))
+    poke8(buf + 2, peek8(hx + ((v >> 4) & 15)))
+    poke8(buf + 3, peek8(hx + (v & 15)))
+    return 4
+end
+
+# свободно ли содержимое sid среди имён и символов всех функций
+func azSymFree(sid: int) -> int
+    var i: int = 0
+    while i < gFuncN
+        var f: int = gFuncIds[i]
+        if azStrEq(azGet(f, 0), sid) == 1
+            return 0
+        end
+        var s13: int = azGet(f, 13)
+        if s13 != 0 && azStrEq(s13, sid) == 1
+            return 0
+        end
+        i = i + 1
+    end
+    return 1
+end
+
+# символ перегрузки: Z<имя><hex4>[<hex4>...] до уникальности
+func azMangleOne(fid: int) -> int
+    # имя (≤200) + 'Z' + hex4 + до 64 продлений hex4 ≤ 461 байт
+    var buf: int = alloc(512)
+    if buf == 0
+        return 0
+    end
+    poke8(buf, 90)
+    var w: int = 1
+    var nm: int = azGet(fid, 0)
+    var np: int = azStrPtr(nm)
+    var nl: int = azStrLen(nm)
+    var i: int = 0
+    while i < nl && w < 200
+        poke8(buf + w, peek8(np + i))
+        w = w + 1
+        i = i + 1
+    end
+    w = w + azHex4(azSigHash16(fid), buf + w)
+    var cnt: int = 0
+    while cnt < 64
+        var sid: int = azStr(buf, w)
+        if sid != 0 && azSymFree(sid) == 1
+            return sid
+        end
+        cnt = cnt + 1
+        w = w + azHex4(cnt, buf + w)
+    end
+    return 0
+end
+
+# Проставить f13 всем функциям, чьё имя встречается больше одного раза.
+# Идемпотентно: перед прогоном все f13 сбрасываются в 0.
+func azMangleOverloads()
+    var i: int = 0
+    while i < gFuncN
+        azSet(gFuncIds[i], 13, 0)
+        i = i + 1
+    end
+    i = 0
+    while i < gFuncN
+        var fid: int = gFuncIds[i]
+        var cnt: int = 0
+        var j: int = 0
+        while j < gFuncN
+            if azStrEq(azGet(gFuncIds[j], 0), azGet(fid, 0)) == 1
+                cnt = cnt + 1
+            end
+            j = j + 1
+        end
+        if cnt > 1
+            azSet(fid, 13, azMangleOne(fid))
+        end
+        i = i + 1
+    end
+end
+
 # azBuildWindows: пересборка top-level окон (H_FUNCS/H_GLOBALS/...) из
 # массивов gXxxIds. Вызывается ОДИН раз при первом азBuild (после парсинга).
 func azBuildWindows()

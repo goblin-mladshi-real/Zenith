@@ -393,6 +393,7 @@ func cgEmitAddrOfExpr(e: int) -> int
                 emit8(0x05)
                 var fixupPos: int = cgCodeLen
                 emit32(0)
+                cgRefAmbig(cgF(e, 0))
                 cgPushFuncRef(fixupPos, cgF(e, 0))
                 return 0
             end
@@ -2433,6 +2434,7 @@ func cgEmitIdentName(name: int) -> int
     end
     # A known function used as a value: emit a function reference
     if cgIsUserFunc(name) == 1
+        cgRefAmbig(name)
         emit8(0x48)
         emit8(0x8D)
         emit8(0x05)
@@ -7747,23 +7749,28 @@ func cgEmitCallBody(c: int) -> int
     # оптимизатор снимал его объявление, но не присваивание, и кодоген
     # падал с "undefined variable".
     var isExtern: int = 0
+    var i: int = 0
+    # объявление callee для перегрузок: >0 = выбрано, -1 = нет деклараций,
+    # 0 = ошибка выбора (первое сообщение уже в cgErrMsg, cgFatal=1)
+    var chosen: int = cgPickFunc(name, cgCallArgc(c), c)
+    if chosen == 0
+        var ovErrR: int = allocReg()
+        if ovErrR < 0
+            ovErrR = 0
+        end
+        emitMovRegImm(ovErrR, 0)
+        return ovErrR
+    end
     # параметры extern-объявления для манглинга mix-вызова (codegen.cpp:6173:
-    # mixPtypes собираются из extern-декларации callee, первое совпадение)
+    # mixPtypes собираются из extern-декларации callee, выбранной по перегрузке)
     var mixPs: int = -1
     var mixN: int = -1
-    var fs: int = cgH(H_FUNCS)
-    var fl: int = cgH(H_FUNCS + 1)
-    var i: int = 0
-    while i < fl
-        var fid: int = cgSide(fs + i)
-        if cgTag(fid) == N_FUNC && cgF(fid, 11) == 1 && cgStrIdsEq(cgF(fid, 0), name) == 1
+    if chosen > 0
+        if cgF(chosen, 11) == 1
             isExtern = 1
-            if mixPs < 0
-                mixPs = cgF(fid, 1)
-                mixN = cgF(fid, 2) / 7
-            end
+            mixPs = cgF(chosen, 1)
+            mixN = cgF(chosen, 2) / 7
         end
-        i = i + 1
     end
     # Stand-in for the un-ported backend dispatch (see the block comment
     # above): C++ only reaches the direct-call arm for a real function, so
@@ -8090,7 +8097,13 @@ func cgEmitCallBody(c: int) -> int
     # образ, а не в libc). Маршрутизация работает и для не-extern вызова
     # C-функции, объявленной в .z без декларации (ptypes пустые).
     var mixSymId: int = 0
-    if cgMixHasAny != 0
+    # Перегрузка: не-extern объявление callee не должно уходить в mix-символ
+    # с тем же базовым именем — иначе пользовательский вызов перехватится.
+    var mixSkip: int = 0
+    if chosen > 0 && cgF(chosen, 11) == 0 && cgPickN > 1
+        mixSkip = 1
+    end
+    if cgMixHasAny != 0 && mixSkip == 0
         if mixPs < 0
             mixPs = 0
             mixN = 0
@@ -8129,7 +8142,11 @@ func cgEmitCallBody(c: int) -> int
             end
         else
             emit8(0xE8)
-            cgPushCallFix(cgCodeLen, name)
+            var fixSym: int = name
+            if chosen > 0
+                fixSym = cgFuncSym(chosen)
+            end
+            cgPushCallFix(cgCodeLen, fixSym)
             emit32(0)
         end
     end
@@ -8277,6 +8294,7 @@ func cgEmitExpr(e: int) -> int
                 emit8(0x05)
                 var fp2: int = cgCodeLen
                 emit32(0)
+                cgRefAmbig(cgF(e, 0))
                 cgPushFuncRef(fp2, cgF(e, 0))
                 return 0
             end
@@ -9535,7 +9553,7 @@ func cgEmitStmt(s: int) -> int
             # rdi = первый аргумент (ошибка) для обработчика catch
             emitLoadRegFromBP64(7, cgErrSlotOff)
             emit8(0xE8)
-            cgPushCallFix(cgCodeLen, cgF(hFid, 0))
+            cgPushCallFix(cgCodeLen, cgFuncSym(hFid))
             emit32(0)
             cgRegsUsed = 1
             cgXmmUsed = 0
@@ -9600,7 +9618,7 @@ func cgEmitFunction(fid: int) -> int
     if cgF(fid, 11) != 0
         return 0
     end
-    cgFuncOffsetPut(cgF(fid, 0), cgCodeLen)
+    cgFuncOffsetPut(cgFuncSym(fid), cgCodeLen)
     cgSetupFunc(fid)
     cgRegsUsed = 0
     cgXmmUsed = 0

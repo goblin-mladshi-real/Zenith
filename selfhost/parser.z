@@ -540,6 +540,20 @@ func parseParam() -> int
     return 1
 end
 
+# ---------- перегрузки ----------
+# есть ли уже объявление с ТОЙ ЖЕ сигнатурой (имя + типы параметров)?
+# Разные параметры при одном имени — легальная перегрузка, полный дубль — нет.
+func funcDupSig(fid: int) -> int
+    var i: int = 0
+    while i < gFuncN
+        if azFuncSigEq(gFuncIds[i], fid) == 1
+            return 1
+        end
+        i = i + 1
+    end
+    return 0
+end
+
 # ---------- блоки ----------
 func parseBlockI(t: int) -> int
     azListBegin()
@@ -1798,15 +1812,8 @@ func parseTry() -> int
             if gPErr != 0
                 return 0
             end
-            var dupf: int = 0
+            var dupf: int = funcDupSig(fid)
             var fname: int = azGet(fid, 0)
-            var dfi: int = 0
-            while dfi < gFuncN
-                if azStrEq(azGet(gFuncIds[dfi], 0), fname) == 1
-                    dupf = 1
-                end
-                dfi = dfi + 1
-            end
             if dupf == 1
                 ethrowS("Duplicate function '", fname, "'")
                 return 0
@@ -1842,15 +1849,8 @@ func parseTry() -> int
         if gPErr != 0
             return 0
         end
-        var dupc: int = 0
+        var dupc: int = funcDupSig(cid)
         var cname: int = azGet(cid, 0)
-        var cfi: int = 0
-        while cfi < gFuncN
-            if azStrEq(azGet(gFuncIds[cfi], 0), cname) == 1
-                dupc = 1
-            end
-            cfi = cfi + 1
-        end
         if dupc == 1
             ethrowS("Duplicate function '", cname, "'")
             return 0
@@ -3384,15 +3384,8 @@ func parseInner() -> int
                                 if check(TFunc) == 1
                                     var fid: int = parseFunction()
                                     if gPErr == 0
-                                        var dupf: int = 0
+                                        var dupf: int = funcDupSig(fid)
                                         var fname: int = azGet(fid, 0)
-                                        var dfi: int = 0
-                                        while dfi < gFuncN
-                                            if azStrEq(azGet(gFuncIds[dfi], 0), fname) == 1
-                                                dupf = 1
-                                            end
-                                            dfi = dfi + 1
-                                        end
                                         if dupf == 1
                                             ethrowS("Duplicate function '", fname, "'")
                                         else
@@ -3448,6 +3441,7 @@ func parseInner() -> int
         return 0
     end
     lowerProgramClasses()
+    azMangleOverloads()
     if gPErr != 0
         return 0
     end

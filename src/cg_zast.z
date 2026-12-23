@@ -113,8 +113,15 @@ var cgWordSize: int = 64
 # and main.cpp reports it as "Codegen error: <what>".
 var cgErr: int = 0
 var cgErrMsg: [256]int
+# Липкая фатальная ошибка (перегрузки): cgErrClear() больше не снимает её и
+# cgErrSet() не перетирает первое сообщение — иначе зонд builtins ниже в
+# cgEmitCallBody (cgErrClear() перед каждым try*Call) стёр бы причину сбоя.
+var cgFatal: int = 0
 
 func cgErrSet(msg: int)
+    if cgFatal != 0
+        return
+    end
     cgErr = 1
     # NOTE: `&arr + i` is element-scaled (= +8*i), so bind the address to a
     # plain int first — otherwise the message lands on every 8th byte and
@@ -142,6 +149,9 @@ func cgErrText() -> int
 end
 
 func cgErrClear()
+    if cgFatal != 0
+        return
+    end
     cgErr = 0
     poke8(&cgErrMsg, 0)
 end
@@ -277,6 +287,9 @@ end
 # печатает их одним сообщением, а один cgErrSet() умеет принять только
 # готовую NUL-терминированную строку.
 func cgErrAppendLit(lit: int)
+    if cgFatal != 0
+        return
+    end
     var dst: int = &cgErrMsg
     var n: int = 0
     while n < 254 && peek8(dst + n) != 0
@@ -293,6 +306,9 @@ end
 
 # то же самое, но источник — ZAST-строка (strId)
 func cgErrAppendStrId(id: int)
+    if cgFatal != 0
+        return
+    end
     var dst: int = &cgErrMsg
     var n: int = 0
     while n < 254 && peek8(dst + n) != 0

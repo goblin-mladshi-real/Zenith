@@ -148,7 +148,7 @@ func cgEmitReal16Entry()
     var fs: int = cgH(H_FUNCS)
     var fl: int = cgH(H_FUNCS + 1)
     if fl > 0
-        entryName = cgF(cgSide(fs), 0)
+        entryName = cgFuncSym(cgSide(fs))
     end
     emit8(0xE8)
     emit16(0)
@@ -161,7 +161,7 @@ end
 # ============================== frame ================================
 # emitReal16Function (codegen_real16.cpp:89)
 func cgEmitReal16Function(fid: int)
-    cgFuncOffsetPut(cgF(fid, 0), cgCodeLen)
+    cgFuncOffsetPut(cgFuncSym(fid), cgCodeLen)
     cgVarClear()
     cgLocals = 0
 
@@ -365,7 +365,12 @@ func cgEmitReal16Call(c: int) -> int
     end
     emit8(0xE8)
     emit16(0)
-    cgR16CallPush(cgCodeLen - 2, cgF(c, 0))
+    var r16n: int = cgF(c, 0)
+    var r16c: int = cgPickFunc(r16n, argc, c)
+    if r16c > 0
+        r16n = cgFuncSym(r16c)
+    end
+    cgR16CallPush(cgCodeLen - 2, r16n)
     if argc > 0
         var nb: int = argc * 2
         if nb <= 127

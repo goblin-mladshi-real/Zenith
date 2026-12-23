@@ -2281,13 +2281,17 @@ func oSimplifyExprs()
     i = 0
     while i < gFuncN
         var fn: int = gFuncIds[i]
-        var li2: int = oRecAdd(gPFrK, gNFrK, 8192, azGet(fn, 0))
-        if li2 >= 0
-            if li2 == gNFrK
-                gNFrK = gNFrK + 1
+        # тип-таблица по имени небезопасна при перегрузках (какое бы возврат
+        # у первого совпадения?) — такие имена не записываем
+        if oNameCount(azGet(fn, 0)) <= 1
+            var li2: int = oRecAdd(gPFrK, gNFrK, 8192, azGet(fn, 0))
+            if li2 >= 0
+                if li2 == gNFrK
+                    gNFrK = gNFrK + 1
+                end
+                poke32(gPFrK + li2 * 24 + 4, azGet(fn, 3))
+                poke32(gPFrK + li2 * 24 + 8, azGet(fn, 4))
             end
-            poke32(gPFrK + li2 * 24 + 4, azGet(fn, 3))
-            poke32(gPFrK + li2 * 24 + 8, azGet(fn, 4))
         end
         i = i + 1
     end
@@ -4349,7 +4353,9 @@ func oInlineTinyFunctions()
     var i: int = 0
     while i < gFuncN
         var fn: int = gFuncIds[i]
-        if azGet(fn, 11) == 0
+        # tiny-инлайн по имени небезопасен при перегрузках (выбор по числу
+        # аргументов не учитывается) — такие имена исключаем из таблицы
+        if azGet(fn, 11) == 0 && oNameCount(azGet(fn, 0)) <= 1
             if azStrLitEq(azGet(fn, 0), "main") == 0
                 if azGet(fn, 10) == 1
                     var retSid: int = peek32(gSideBase + azGet(fn, 9) * 4)
@@ -4531,6 +4537,20 @@ func oFuncAny(name: int) -> int
         i = i + 1
     end
     return 0
+end
+
+# сколько объявлений (включая extern) имеет имя — >1 = перегрузка:
+# инлайн и паттерны по имени для таких имён небезопасны
+func oNameCount(name: int) -> int
+    var n: int = 0
+    var i: int = 0
+    while i < gFuncN
+        if azStrEq(azGet(gFuncIds[i], 0), name) == 1
+            n = n + 1
+        end
+        i = i + 1
+    end
+    return n
 end
 
 # заполнить gTbGlSet (имена глобалов) из gGlobalIds
@@ -4848,14 +4868,21 @@ func oFindReachable(name: int)
                     poke32(gPReach + gNReach * 24, cur)
                     gNReach = gNReach + 1
                 end
-                if azGet(fid, 11) == 0
-                    oRefReset()
-                    oCollectFuncRefsBlock(azGet(fid, 9), azGet(fid, 10))
-                    var i: int = 0
-                    while i < gORefN
-                        oReachEnq(peek32(gPORef + i * 24))
-                        i = i + 1
+                # расширяем ВСЕ перегрузки с этим именем (rows gPFnUser
+                # содержат по одной записи на не-extern функцию)
+                var u: int = 0
+                while u < gNFnUser
+                    if azStrEq(peek32(gPFnUser + u * 24), cur) == 1
+                        var f2: int = peek32(gPFnUser + u * 24 + 4)
+                        oRefReset()
+                        oCollectFuncRefsBlock(azGet(f2, 9), azGet(f2, 10))
+                        var i: int = 0
+                        while i < gORefN
+                            oReachEnq(peek32(gPORef + i * 24))
+                            i = i + 1
+                        end
                     end
+                    u = u + 1
                 end
             end
         end
@@ -6694,6 +6721,11 @@ func oTpCallQ(e: int, lit: int, nargs: int) -> int
         return 0
     end
     if azGet(e, 3) != nargs
+        return 0
+    end
+    # перегрузка такого имени: паттерн встроенной семантики по имени+argc
+    # может не совпасть с выбранной декларацией — не переписываем
+    if oNameCount(azGet(e, 0)) > 1
         return 0
     end
     return azStrLitEq(azGet(e, 0), lit)
