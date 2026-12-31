@@ -2942,7 +2942,15 @@ func ssixEmitFn(fi: int) -> int
     emit8(0x48)
     emit8(0x89)
     emit8(0xE5)                  # mov rbp,rsp
-    ssixSubRsp(frameSize)
+    # Кадр на 8 байт больше слотов: под ним (rbp-frameSize-16) лежит
+    # сохранённый callee-saved rbx. Пул аллокатора {rax,rcx,rdx,rbx,rsi,rdi}
+    # содержит rbx, к тому же ssixEmitPrintStr держит указатель строки в rbx —
+    # без сохранения Zenith-функция портила rbx вызывающему коду. На границе
+    # с C это ломало zthr_child_main: после return из worker индекс слота `i`
+    # в rbx оказывался мусором, g_done не выставлялся и thread_join висел.
+    # +8 также меняет выравнивание: после push rbx rsp снова кратен 16.
+    ssixSubRsp(frameSize + 8)
+    ssixPushReg(3)               # push rbx (callee-saved)
     cgRegsUsed = 0
     cgXmmUsed = 0
     if ssixStoTotal > 0
@@ -3053,7 +3061,8 @@ func ssixEmitFn(fi: int) -> int
         return 1
     end
     emitLabel(cgFuncEndLabel)
-    ssixAddRsp(frameSize)
+    ssixPopReg(3)                # pop rbx (symmetric to the prologue push)
+    ssixAddRsp(frameSize + 8)
     if structRet == 1
         ssixPopReg(15)           # pop r15
     end
@@ -3108,7 +3117,11 @@ func ssixEmitBlock(b: int) -> int
     var fx: int = 0
     while fx < ssixColValN
         var fv: int = ssixColVal[fx]
-        if ssixPhiDst[fv] == 0 && ssixColLast[fv] > ssixBlkEnd[b] && ssixColDef[fv] <= ssixBlkEnd[b]
+        # >=, не >: для значения, живущего через обратное ребро, back-edge
+        # расширение ставит last ровно на ssixBlkEnd[источника]. При строгом >
+        # такой регистр не восстанавливался на выходе из тела цикла и читался
+        # устаревшим на второй итерации заголовка.
+        if ssixPhiDst[fv] == 0 && ssixColLast[fv] >= ssixBlkEnd[b] && ssixColDef[fv] <= ssixBlkEnd[b]
             var freg: int = ssixColGPass[fv]
             if freg != 0 && ssixColG[fv] != freg
                 if ssixColG[fv] == 0
