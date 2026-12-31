@@ -1,0 +1,16 @@
+app console
+
+const c: int = 7
+
+func main() -> int
+    var b: bool = true
+    print(b)
+    println("")
+    var d: bool = false
+    print(d)
+    println("")
+    var v: int = c + 1
+    print(v)
+    println("")
+    return 0
+end

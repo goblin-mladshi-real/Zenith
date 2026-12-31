@@ -15,6 +15,7 @@
 use cg_type
 use cg_shader
 use cg_httpdl_blob
+use cg_zthr_blob
 use cg_disasm_blob
 use cg_tls_blob
 use cg_js_blob
@@ -1351,16 +1352,26 @@ func cgEmitBinaryExpr(bin: int, isFloat: int) -> int
                 r = 0
             end
             var setOp: int = 0x93
+            # NaN: unordered (ucomiss с NaN) ставит ZF=PF=CF=1, и
+            # sete/setne/setb/setbe дают ложный результат. PF=1 только при
+            # unordered (у упорядоченных результатов PF=0) — jnp отводит
+            # поток на исправление. seta/setae на unordered и так дают
+            # false (CF=1) — защита не нужна.
+            var nanFix: int = 0
             if cgStrIs(op, "==") == 1
                 setOp = 0x94
+                nanFix = 1
             else if cgStrIs(op, "!=") == 1
                 setOp = 0x95
+                nanFix = 2
             else if cgStrIs(op, "<") == 1
                 setOp = 0x92
+                nanFix = 1
             else if cgStrIs(op, ">") == 1
                 setOp = 0x97
             else if cgStrIs(op, "<=") == 1
                 setOp = 0x96
+                nanFix = 1
             else
                 setOp = 0x93
             end
@@ -1376,6 +1387,16 @@ func cgEmitBinaryExpr(bin: int, isFloat: int) -> int
             emit8(0x0F)
             emit8(0xB6)
             emit8(0xC0 | ((r & 7) << 3) | (r & 7))
+            if nanFix != 0
+                var lblNan: int = newLabel()
+                emitJccRaw(0x8B, lblNan)
+                if nanFix == 2
+                    emitMovRegImm(r, 1)
+                else
+                    emitMovRegImm(r, 0)
+                end
+                emitLabel(lblNan)
+            end
             return r
         end
     end
@@ -2054,16 +2075,26 @@ func cgEmitBinaryFloat(op: int, left: int, right: int) -> int
         # SETcc (0F 9x) on a byte register: rsi/rdi and r8+ need REX, which
         # must precede the instruction. r is always in {0,1,2,3,6,7} here.
         var setOp: int = 0x93
+        # NaN: unordered (ucomiss с NaN) ставит ZF=PF=CF=1, и
+        # sete/setne/setb/setbe дают ложный результат. PF=1 только при
+        # unordered (у упорядоченных результатов PF=0) — jnp отводит
+        # поток на исправление. seta/setae на unordered и так дают
+        # false (CF=1) — защита не нужна.
+        var nanFix: int = 0
         if cgStrIs(op, "==") == 1
             setOp = 0x94
+            nanFix = 1
         else if cgStrIs(op, "!=") == 1
             setOp = 0x95
+            nanFix = 2
         else if cgStrIs(op, "<") == 1
             setOp = 0x92
+            nanFix = 1
         else if cgStrIs(op, ">") == 1
             setOp = 0x97
         else if cgStrIs(op, "<=") == 1
             setOp = 0x96
+            nanFix = 1
         else
             setOp = 0x93
         end
@@ -2079,6 +2110,16 @@ func cgEmitBinaryFloat(op: int, left: int, right: int) -> int
         emit8(0x0F)
         emit8(0xB6)
         emit8(0xC0 | ((r & 7) << 3) | (r & 7))
+        if nanFix != 0
+            var lblNan: int = newLabel()
+            emitJccRaw(0x8B, lblNan)
+            if nanFix == 2
+                emitMovRegImm(r, 1)
+            else
+                emitMovRegImm(r, 0)
+            end
+            emitLabel(lblNan)
+        end
         return r
     end
     # Float arithmetic (+, -, *, /): the result stays in an XMM register and
@@ -7818,6 +7859,10 @@ func cgEmitCallBody(c: int) -> int
                 return cgLinResReg
             end
             cgErrClear()
+            if cgTryZthrCall(c) == 1
+                return cgLinResReg
+            end
+            cgErrClear()
             if cgTryLinuxWLCall(c) == 1
                 return cgLinResReg
             end
@@ -10758,6 +10803,14 @@ func cgTryLinuxCall(c: int) -> int
                 end
             end
         end
+        # Общий fallback: любой expr с типом string (вызов функции,
+        # возвращающей string, сравнение строк и т.п.)
+        if isStringArg == 0
+            var at2: int = cgExprType(arg)
+            if cgTk(at2) == TK_STRING && cgTIsPtr(at2) == 0
+                isStringArg = 1
+            end
+        end
 
         if isStringArg == 1
             # ================= строковый аргумент =================
@@ -12873,6 +12926,41 @@ func cgIsHttpDlName(n: int) -> int
     return 0
 end
 
+# Имена thread/mutex-билтинов zthr-блоба (tools/zthr.c: zthr_entry, op 1..10).
+func cgIsZthrName(n: int) -> int
+    if cgStrIs(n, "thread_spawn") == 1
+        return 1
+    end
+    if cgStrIs(n, "thread_join") == 1
+        return 1
+    end
+    if cgStrIs(n, "thread_sleep") == 1
+        return 1
+    end
+    if cgStrIs(n, "thread_id") == 1
+        return 1
+    end
+    if cgStrIs(n, "thread_yield") == 1
+        return 1
+    end
+    if cgStrIs(n, "thread_count") == 1
+        return 1
+    end
+    if cgStrIs(n, "thread_alive") == 1
+        return 1
+    end
+    if cgStrIs(n, "mutex_lock") == 1
+        return 1
+    end
+    if cgStrIs(n, "mutex_unlock") == 1
+        return 1
+    end
+    if cgStrIs(n, "mutex_trylock") == 1
+        return 1
+    end
+    return 0
+end
+
 # ===================== detect*Usage =====================
 # Пять обходчиков из codegen.cpp:8646..8656. Все они — один и тот же обход
 # ZAST, отличается только предикат имени и ставящийся флаг; шаблон —
@@ -13652,6 +13740,130 @@ func cgDetectHttpDlUsage()
     end
 end
 
+# ===================== zthr (thread/mutex) detect =====================
+# Тот же обход ZAST, что cgDetectHttpDl* выше (предикат cgIsZthrName,
+# ставит cgZthrUsed); шаблон — codegen.cpp:8646..8656.
+func cgDetectZthrExprUsage(e: int)
+    if e == 0
+        return
+    end
+    var t: int = cgTag(e)
+    if t == N_CALL
+        if cgIsZthrName(cgF(e, 0)) == 1
+            cgZthrUsed = 1
+        end
+        var na: int = cgCallArgc(e)
+        var ai: int = 0
+        while ai < na
+            cgDetectZthrExprUsage(cgCallArg(e, ai))
+            ai = ai + 1
+        end
+        return
+    end
+    if t == N_BINARY
+        cgDetectZthrExprUsage(cgF(e, 0))
+        cgDetectZthrExprUsage(cgF(e, 1))
+    else if t == N_MEMBER
+        cgDetectZthrExprUsage(cgF(e, 0))
+    else if t == N_ARRAYACC
+        cgDetectZthrExprUsage(cgF(e, 0))
+        cgDetectZthrExprUsage(cgF(e, 1))
+    end
+end
+
+func cgDetectZthrBlock(start: int, len: int)
+    if start == 0 || len <= 0
+        return
+    end
+    var i: int = 0
+    while i < len
+        cgDetectZthrStmt(cgSide(start + i))
+        i = i + 1
+    end
+end
+
+func cgDetectZthrStmt(s: int)
+    if s == 0
+        return
+    end
+    var t: int = cgTag(s)
+    if t == N_RETURN
+        cgDetectZthrExprUsage(cgF(s, 0))
+    else if t == N_EXPRSTMT
+        cgDetectZthrExprUsage(cgF(s, 0))
+    else if t == N_ASSIGN
+        cgDetectZthrExprUsage(cgF(s, 3))
+        cgDetectZthrExprUsage(cgF(s, 4))
+    else if t == N_VARDECL
+        cgDetectZthrExprUsage(cgF(s, 7))
+    else if t == N_IF
+        cgDetectZthrExprUsage(cgF(s, 0))
+        cgDetectZthrBlock(cgF(s, 1), cgF(s, 2))
+        cgDetectZthrBlock(cgF(s, 3), cgF(s, 4))
+    else if t == N_WHILE
+        cgDetectZthrExprUsage(cgF(s, 0))
+        cgDetectZthrBlock(cgF(s, 1), cgF(s, 2))
+    else if t == N_LOOP
+        cgDetectZthrBlock(cgF(s, 0), cgF(s, 1))
+    else if t == N_SWITCH
+        cgDetectZthrExprUsage(cgF(s, 0))
+        var cs: int = cgF(s, 1)
+        var cl: int = cgF(s, 2)
+        var j: int = 0
+        while j < cl
+            # запись кейса = [condition, bodyStart, bodyLen] (parser.z:1695)
+            cgDetectZthrExprUsage(cgSide(cs + j))
+            cgDetectZthrBlock(cgSide(cs + j + 1), cgSide(cs + j + 2))
+            j = j + 3
+        end
+    else if t == N_FOR
+        cgDetectZthrExprUsage(cgF(s, 1))
+        cgDetectZthrExprUsage(cgF(s, 2))
+        cgDetectZthrExprUsage(cgF(s, 3))
+        cgDetectZthrBlock(cgF(s, 4), cgF(s, 5))
+    else if t == N_THROW
+        cgDetectZthrExprUsage(cgF(s, 0))
+    else if t == N_TRY
+        cgDetectZthrBlock(cgF(s, 0), cgF(s, 1))
+    end
+end
+
+func cgDetectZthrUsage()
+    if cgZthrUsed != 0
+        return
+    end
+    var fs: int = cgH(H_FUNCS)
+    var fl: int = cgH(H_FUNCS + 1)
+    var i: int = 0
+    while i < fl
+        var fid: int = cgSide(fs + i)
+        if fid != 0
+            if cgTag(fid) == N_FUNC
+                if cgF(fid, 11) == 0
+                    cgDetectZthrBlock(cgF(fid, 9), cgF(fid, 10))
+                end
+            end
+        end
+        if cgZthrUsed != 0
+            return
+        end
+        i = i + 1
+    end
+    var gs: int = cgH(H_GLOBALS)
+    var gl: int = cgH(H_GLOBALS + 1)
+    var g: int = 0
+    while g < gl
+        var gid: int = cgSide(gs + g)
+        if gid != 0
+            cgDetectZthrExprUsage(cgF(gid, 7))
+        end
+        if cgZthrUsed != 0
+            return
+        end
+        g = g + 1
+    end
+end
+
 # rdi(7)/rsi(6)/rdx(2)/rcx(1) — из аллокатора; пин после staging, чтобы
 # выражение следующего аргумента не затёрло уже поставленный регистр.
 func cgHttpDlGuard(wantReg: int)
@@ -13863,6 +14075,126 @@ func cgTryHttpDlCall(c: int) -> int
     emitJmp(exitLabel)
 
     emitLabel(exitLabel)
+    cgRegsUsed = 0
+    freeReg(1)
+    freeReg(2)
+    freeReg(3)
+    var r: int = allocReg()
+    if r != 0
+        emitMovReg(r, 0)
+        freeReg(0)
+    end
+    cgRegsUsed = saved & ~(1 << r)
+    reloadRegs()
+    cgRegsUsed = saved | (1 << r)
+    if r < 0
+        cgLinResReg = 0
+    else
+        cgLinResReg = r
+    end
+    return 1
+end
+
+# ============================================================================
+# zthr: thread/mutex-билтины поверх embedded blob (src/cg_zthr_blob.z,
+# tools/zthr.c). Точка входа zthr_entry(op, a1..a5): rdi=op, rsi=a1, rdx=a2,
+# rcx=a3, r8=a4, r9=a5, результат в rax — staged SysV-вызов `call rel32`.
+#
+#   thread_spawn(fn, arg)  -> handle | -11 (EAGAIN)   fn(arg) в новом потоке
+#   thread_join(h)         -> 0 | -9
+#   thread_sleep(ms)       -> 0
+#   thread_id()            -> tid
+#   thread_yield()         -> 0
+#   thread_count()         -> живых потоков
+#   thread_alive(h)        -> 1 | 0
+#   mutex_lock(m)          -> 0 | <0
+#   mutex_unlock(m)        -> 0 | <0
+#   mutex_trylock(m)       -> 0 | -16 (EBUSY)
+# ============================================================================
+
+# 0 = не наш билтин (схема tryHttpDlCall/tryDisasmCall).
+func cgTryZthrCall(c: int) -> int
+    var name: int = cgF(c, 0)
+    var op: int = 0
+    if cgStrIs(name, "thread_spawn") == 1
+        op = 1
+    else if cgStrIs(name, "thread_join") == 1
+        op = 2
+    else if cgStrIs(name, "thread_sleep") == 1
+        op = 3
+    else if cgStrIs(name, "thread_id") == 1
+        op = 4
+    else if cgStrIs(name, "thread_yield") == 1
+        op = 5
+    else if cgStrIs(name, "mutex_lock") == 1
+        op = 6
+    else if cgStrIs(name, "mutex_unlock") == 1
+        op = 7
+    else if cgStrIs(name, "mutex_trylock") == 1
+        op = 8
+    else if cgStrIs(name, "thread_count") == 1
+        op = 9
+    else if cgStrIs(name, "thread_alive") == 1
+        op = 10
+    else
+        return 0
+    end
+
+    # argc-валидация (tools/zthr.c zthr_entry): spawn=2, join/sleep/lock/
+    # unlock/trylock/alive=1, id/yield/count=0.
+    var argc: int = cgCallArgc(c)
+    if op == 1
+        if argc != 2
+            return 0
+        end
+    else if op == 4 || op == 5 || op == 9
+        if argc != 0
+            return 0
+        end
+    else if argc != 1
+        return 0
+    end
+
+    if cgZthrEntryLabel < 0
+        cgZthrEntryLabel = newLabel()
+    end
+    cgZthrUsed = 1
+
+    var saved: int = cgRegsUsed
+    spillRegs()
+    cgRegsUsed = 0
+
+    # a1 -> rsi, a2 -> rdx (r8/r9 не нужны: max argc = 2).
+    if argc >= 1
+        var a0: int = cgEmitExpr(cgCallArg(c, 0))
+        if a0 != 6
+            emitMovReg(6, a0)
+        end
+        freeReg(a0)
+        cgHttpDlGuard(6)
+    end
+    if argc >= 2
+        var a1: int = cgEmitExpr(cgCallArg(c, 1))
+        if a1 != 2
+            emitMovReg(2, a1)
+        end
+        freeReg(a1)
+        cgHttpDlGuard(2)
+    end
+
+    # op -> rdi (mov r64, imm32)
+    emit8(0x48)
+    emit8(0xC7)
+    emit8(0xC7)
+    emit32(op)
+    cgHttpDlGuard(7)
+
+    # call rel32 в точку входа blob'а
+    emit8(0xE8)
+    cgFixPush(cgCodeLen, cgZthrEntryLabel)
+    emit32(0)
+
+    # Пересадить результат (rax -> регистр аллокатора) — как TLS/JS/httpdl.
     cgRegsUsed = 0
     freeReg(1)
     freeReg(2)

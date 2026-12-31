@@ -5190,7 +5190,7 @@ func cgBuildELF()
     # Characteristics 0xE0000020 при jsUsed).
     cgImgPut32(CG_PT_LOAD)
     var pflags: int = CG_PF_R + CG_PF_X
-    if cgJsUsed != 0 || cgTlsUsed != 0 || cgDisasmUsed != 0 || cgHttpDlUsed != 0
+    if cgJsUsed != 0 || cgTlsUsed != 0 || cgDisasmUsed != 0 || cgHttpDlUsed != 0 || cgZthrUsed != 0
         pflags = CG_PF_R + CG_PF_W + CG_PF_X
     end
     cgImgPut32(pflags)
@@ -5678,7 +5678,7 @@ func cgBuildELFLib()
     # ---- PT_LOAD 1: RX, p_vaddr = 0 (base-relative) ----
     cgImgPut32(CG_PT_LOAD)
     var pflags: int = CG_PF_R + CG_PF_X
-    if cgJsUsed != 0 || cgTlsUsed != 0 || cgDisasmUsed != 0 || cgHttpDlUsed != 0
+    if cgJsUsed != 0 || cgTlsUsed != 0 || cgDisasmUsed != 0 || cgHttpDlUsed != 0 || cgZthrUsed != 0
         pflags = CG_PF_R + CG_PF_W + CG_PF_X
     end
     cgImgPut32(pflags)
@@ -5917,6 +5917,11 @@ func cgBuildKO()
         # отклоняем его так же, как остальные блобы (codegen_ko.cpp:226).
         if cgHttpDlUsed != 0
             cgKoFail("http_download builtins")
+            return
+        end
+        # zthr-блоб пишет свои g_*-массивы внутри .text — userspace-механика.
+        if cgZthrUsed != 0
+            cgKoFail("thread builtins")
             return
         end
         if cgSoundUsed != 0
@@ -6333,7 +6338,7 @@ func cgBuildKO()
     # входа в блоб валидны без релокаций. Реальный .ko отклоняет все четыре
     # билтина выше, так что это срабатывает только для --obj.
     var blobText: int = 0
-    if cgObjOutput != 0 && (cgJsUsed != 0 || cgTlsUsed != 0 || cgDisasmUsed != 0 || cgHttpDlUsed != 0)
+    if cgObjOutput != 0 && (cgJsUsed != 0 || cgTlsUsed != 0 || cgDisasmUsed != 0 || cgHttpDlUsed != 0 || cgZthrUsed != 0)
         blobText = 1
     end
     var shStart: int = cgElW
@@ -6760,6 +6765,10 @@ func cgFreshState()
     cgHttpDlUsed = 0
     cgHttpDlBlobEmitted = 0
     cgHttpDlEntryLabel = -1
+    # codegen.h — то же самое для zthr-блоба (thread/mutex runtime).
+    cgZthrUsed = 0
+    cgZthrBlobEmitted = 0
+    cgZthrEntryLabel = -1
     # codegen.h — результат отложенной эмиссии tls-блоба. Без сброса
     # многосборочный харнесс унаследовал бы флаг от предыдущего образа и
     # cgEmitTlsBlob() не положил бы блоб во второй контейнер.
@@ -6853,6 +6862,7 @@ func cgGenerateWide()
     cgDetectSoundUsage()
     cgDetectTlsUsage()
     cgDetectHttpDlUsage()
+    cgDetectZthrUsage()
     cgDetectJsUsage()
     cgDetectDisasmUsage()
     cgDetectVkUsage()
@@ -6940,6 +6950,9 @@ func cgGenerateWide()
     end
     if cgHttpDlUsed != 0 && cgLibOutput == 0
         cgEmitHttpDlBlob()
+    end
+    if cgZthrUsed != 0 && cgLibOutput == 0
+        cgEmitZthrBlob()
     end
     if cgJsUsed != 0 && cgLibOutput == 0
         cgEmitJsBlob()

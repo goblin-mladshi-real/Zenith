@@ -19,6 +19,7 @@
 #   ./selfhost_build.sh --stages 2      # только stage1..stage2
 #   ./selfhost_build.sh --obj           # дополнительно main.z -> .o
 #   ./selfhost_build.sh --smoke         # смоук: собрать и запустить прогу
+#   ./selfhost_build.sh --ir            # собирать через SSA IR-бэкенд (--ir)
 set -e
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
@@ -30,12 +31,14 @@ FLAGS="-3s -3r -3d"
 STAGES=3
 WANT_OBJ=0
 WANT_SMOKE=0
+WANT_IR=0
 
 while [ $# -gt 0 ]; do
     case "$1" in
         --stages) STAGES="$2"; shift 2 ;;
         --obj)    WANT_OBJ=1; shift ;;
         --smoke)  WANT_SMOKE=1; shift ;;
+        --ir)     WANT_IR=1; shift ;;
         -h|--help)
             sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'
             exit 0 ;;
@@ -55,6 +58,10 @@ fi
 if [ ! -f "$MAIN" ]; then
     echo "selfhost_build: исходник $MAIN не найден." >&2
     exit 1
+fi
+
+if [ "$WANT_IR" = "1" ]; then
+    FLAGS="$FLAGS --ir"
 fi
 
 mkdir -p "$OUT"

@@ -1,0 +1,40 @@
+app console
+
+func main() -> int
+    var n: int = 1
+    switch n
+    case 0:
+        print(100)
+    case 1:
+        print(200)
+    case:
+        print(300)
+    end
+    println("")
+    var i: int = 0
+    while i < 3
+        print(i)
+        println("")
+        i = i + 1
+    end
+    for j = 0, 2
+        print(j * 10)
+        println("")
+    end
+    loop
+        print(999)
+        break
+    end
+    println("")
+    var k: int = 0
+    while k < 5
+        if k == 2
+            k = k + 1
+            continue
+        end
+        print(k)
+        println("")
+        k = k + 1
+    end
+    return 0
+end

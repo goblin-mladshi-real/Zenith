@@ -1,0 +1,14 @@
+app console
+
+func main() -> int
+    var x: int = 5
+    var p: ptr<int> = &x
+    *p = 42
+    print(x)
+    println("")
+    var q: ptr<int> = &x
+    *q = x + 1
+    print(q)
+    println("")
+    return 0
+end

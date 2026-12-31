@@ -1,0 +1,18 @@
+app console
+
+func mk() -> string
+    return "hello"
+end
+
+func main() -> int
+    var s: string = "direct"
+    print(s)
+    println("")
+    print(mk())
+    println("")
+    println(mk())
+    println("")
+    print("lit")
+    println("")
+    return 0
+end

@@ -1,0 +1,17 @@
+app console
+
+func main() -> int
+    var x: float = 2.5
+    var y: float = 0.5
+    print(x + y)
+    println("")
+    print(x * 2.0)
+    println("")
+    print(x > y)
+    println("")
+    print(ftoi(x))
+    println("")
+    print(itof(3))
+    println("")
+    return 0
+end

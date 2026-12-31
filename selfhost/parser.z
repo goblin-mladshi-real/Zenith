@@ -1865,6 +1865,11 @@ func parseTry() -> int
     azSet(id, 2, firstCatch)
     azSet(id, 3, gLStart)
     azSet(id, 4, gLLen)
+    # 'end' закрывает сам try-стейтмент (как в parseIf); без этого его съедал
+    # оборачивающий блок функции и всё после try в той же функции ломалось.
+    if consume(TEnd, "Expected 'end' after try") == 0
+        return 0
+    end
     return id
 end
 
@@ -2570,7 +2575,7 @@ func parsePrimary() -> int
                                             pbLit("' type is only available in GUI applications (add 'app gui' at top)")
                                             pbFlush()
                                             azErrBufInit()
-                                            azEAdd(tokStr(gPos))
+                                            azEAddLit(tokStr(gPos))
                                             azEAddLit(" requires GUI")
                                             gPErr = 1
                                             return 0

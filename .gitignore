@@ -48,3 +48,9 @@ winpe_work/
 /diag.txt
 /.zenpkg/
 /Zenith/
+
+# conf_tests build artifacts
+/conf_tests/target/
+/conf_tests/out/
+/conf_tests/build/
+/conf_tests/lib/

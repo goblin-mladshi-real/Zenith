@@ -1,0 +1,7 @@
+app console
+
+func main() -> int
+    print(1)
+    println("")
+    return 0
+end

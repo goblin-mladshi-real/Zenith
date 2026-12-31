@@ -1,0 +1,9 @@
+[workspace]
+b = src
+comp_dir* = src
+elf* = out
+dir* = build
+so* = lib
+ko* = out
+self* = build
+bin* = out

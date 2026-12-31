@@ -351,13 +351,21 @@ func mCodegen(outPath: int, exeDir: int, isoPath: int, flags: int) -> int
     # --ir / --ir-ssa: ZAST -> SSA IR (с phi) до генерации; оптимизатор не
     # вызывается, cgGenerateWide() увидит cgSsaMode == 1 и уйдёт в ssixEmit().
     if cgSsaMode == 1
+        # таблица структур (cgSl*) нужна уже при снижении: обращения к
+        # членам и размеры storage-слотов читают её до cgGenerateWide
+        cgComputeStructLayouts()
         if ssirBuild() != 0
             eprint("SSA IR error: ")
             eprintln(ssirErrText())
             return 1
         end
+        eprintln("SSIRBUILD-OK")
+        eprintln("TRACE-SSIRBUILD-DONE")
     end
+    eprintln("TRACE-CG-WIDE-ENTER")
     cgGenerateWide()
+    eprintln("CGWIDE-OK")
+    eprintln("TRACE-CG-WIDE-DONE")
     if cgHasErr() != 0
         eprint("Codegen error: ")
         eprintln(cgErrText())
@@ -389,6 +397,7 @@ func mCodegen(outPath: int, exeDir: int, isoPath: int, flags: int) -> int
         eprintln("'")
         return 1
     end
+    eprintln("TRACE-WRITTEN")
     # --iso: wrap the flat boot image into a bootable ISO 9660 (El Torito).
     # BIOS/Bare go through cgBiosBuildIso (stub + flat image -> ISO); the
     # backend itself rejects the EFI app type.
@@ -2003,27 +2012,102 @@ func cmdBuild(libModeIn: int, bugOn: int, bugStrict: int, argc: int, argv: int) 
     gDirN = 0
     var pos: int = 0
     var inDepSec: int = 0
+    var inWsSec: int = 0
     while pos < wlen
         pos = nextLine(wf, wlen, pos)
         if mSLen(&gTLine) > 0
+            # NB: адрес буфера — только через переменную: peek8(&gTLine + i)
+            # парсится неверно (байты читаются не по тем адресам).
+            var ta: int = &gTLine
             if sEq(&gTLine, "output dll") == 1
                 libMode = 1
             else if sEq(&gTLine, "platform linux") == 1
                 platformLinux = 1
             else if sEq(&gTLine, "platform windows") == 1
                 platformLinux = 0
-            else if peek8(&gTLine) == 91
-                # заголовок секции: [deps] открывает её, любой другой — закрывает
+            else if peek8(ta) == 91
+                # заголовок секции: [deps] / [workspace] открывают её,
+                # любой другой — закрывает обе
                 if sEq(&gTLine, "[deps]") == 1
                     inDepSec = 1
+                    inWsSec = 0
+                else if sEq(&gTLine, "[workspace]") == 1
+                    inWsSec = 1
+                    inDepSec = 0
                 else
                     inDepSec = 0
+                    inWsSec = 0
                 end
             else if inDepSec == 1
                 # строка внутри [deps] — спецификация пакета, не каталог исходников
+            else if inWsSec == 1 && sHasChar(&gTLine, mSLen(&gTLine), 61) == 1
+                # переменная секции [workspace]: name = value
+                var tn: int = mSLen(&gTLine)
+                var eqp: int = -1
+                var eqi: int = 0
+                while eqi < tn
+                    if peek8(ta + eqi) == 61
+                        eqp = eqi
+                    end
+                    eqi = eqi + 1
+                end
+                if eqp > 0
+                    var ns: int = 0
+                    while ns < eqp && (peek8(ta + ns) == 32 || peek8(ta + ns) == 9)
+                        ns = ns + 1
+                    end
+                    var ne: int = eqp
+                    while ne > ns && (peek8(ta + ne - 1) == 32 || peek8(ta + ne - 1) == 9)
+                        ne = ne - 1
+                    end
+                    var vs: int = eqp + 1
+                    while vs < tn && (peek8(ta + vs) == 32 || peek8(ta + vs) == 9)
+                        vs = vs + 1
+                    end
+                    var ve: int = tn
+                    while ve > vs && (peek8(ta + ve - 1) == 32 || peek8(ta + ve - 1) == 9)
+                        ve = ve - 1
+                    end
+                    if ne > ns && ve > vs
+                        var nm: int = alloc(256)
+                        var vl: int = alloc(4096)
+                        if nm != 0 && vl != 0
+                            sSet(nm, "")
+                            sAddRange(nm, ta, ns, ne)
+                            sSet(vl, "")
+                            sAddRange(vl, ta, vs, ve)
+                            if sEq(nm, "b") == 1 || sEq(nm, "comp_dir*") == 1
+                                # каталог исходников (без дублей)
+                                var dup: int = 0
+                                var dxi: int = 0
+                                while dxi < gDirN
+                                    if sEq(gDirs[dxi], vl) == 1
+                                        dup = 1
+                                    end
+                                    dxi = dxi + 1
+                                end
+                                if dup == 0 && gDirN < 64
+                                    gDirs[gDirN] = vl
+                                    gDirN = gDirN + 1
+                                end
+                            else
+                                # elf*/dir*/so*/ko*/self*/bin* — создать каталог
+                                if sEq(nm, "elf*") == 1 || sEq(nm, "dir*") == 1 || sEq(nm, "so*") == 1 || sEq(nm, "ko*") == 1 || sEq(nm, "self*") == 1 || sEq(nm, "bin*") == 1
+                                    var pp: int = alloc(8192)
+                                    if pp != 0
+                                        sSet(pp, &gDir)
+                                        sAddChar(pp, 47)
+                                        sAdd(pp, vl)
+                                        zMkdir(pp)
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
             else if sHasChar(&gTLine, mSLen(&gTLine), 58) == 1
                 # dep-спека id:name[@ver] (содержит ':') — пропускаем, как C++ (find(':'))
-            else if peek8(&gTLine) == 35
+            else if peek8(ta) == 35
                 # комментарий
             else
                 if gDirN < 64
@@ -3751,6 +3835,26 @@ func main(argc: int, argv: int) -> int
             isoMode = 1
         else if sEq(a, "--ir") || sEq(a, "--ir-ssa")
             ssaMode = 1
+        else if peek8(a) == 45 && peek8(a + 1) == 106
+            # -j<n>: число параллельных джобов (gJobs). Чистый парсинг —
+            # значение читают планировщики; неверный формат = ошибка выхода.
+            var jv: int = 0
+            var jp: int = 2
+            var jbad: int = 0
+            while peek8(a + jp) != 0
+                var jc: int = peek8(a + jp)
+                if jc < 48 || jc > 57
+                    jbad = 1
+                else if jv <= 1024
+                    jv = jv * 10 + (jc - 48)
+                end
+                jp = jp + 1
+            end
+            if jbad != 0 || jp == 2 || jv < 1 || jv > 1024
+                eprintln("Error: -j<n> requires a job count in 1..1024")
+                return 1
+            end
+            gJobs = jv
         else if sEq(a, "--no-opt")
             noOpt = 1
         else if sEq(a, "--obj")

@@ -1,0 +1,10 @@
+app console
+
+func main() -> int
+    var p: ptr<int> = alloc(16)
+    p[0] = 42
+    print(p[0])
+    println("")
+    free(p)
+    return 0
+end

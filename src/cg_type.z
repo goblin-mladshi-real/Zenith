@@ -412,6 +412,11 @@ func cgPopulateGlobalVarInfos()
             var gi: int = cgGoFind(cgF(gid, 0))
             if gi >= 0
                 cgVarPut(cgF(gid, 0), cgGoOff[gi], cgFAddr(gid, 1), 1, cgF(gid, 9), cgArrN(cgF(gid, 8)))
+            else
+                # --ir: lowering идёт до сборки образа, таблицы
+                # globalOffsets ещё нет — регистрируем глобал с нулевым
+                # смещением; точное GADDR возьмёт cgGoOff на этапе эмита
+                cgVarPut(cgF(gid, 0), 0, cgFAddr(gid, 1), 1, cgF(gid, 9), cgArrN(cgF(gid, 8)))
             end
         end
         i = i + 1

@@ -14,23 +14,44 @@
 
 var ssixCurFn: int = -1
 var ssixArgVal: [64]int
-var ssixLbl: [16384]int
+var ssixLbl: [262144]int
 # seq каждой инструкции (для liveness-решений при выдаче временных
 # регистров); ssixCurSeq — seq текущей эмитируемой инструкции.
-var ssixSeq: [262144]int
+var ssixSeq: [1048576]int
 var ssixCurSeq: int = 0
+# storage-регион текущей функции: off = -cumEnd (append-only по id значения),
+# итоговый размер (кратен 8) — ssixStoTotal; off по значению — ssixStoOff[v].
+var ssixStoOff: [262144]int
+var ssixStoTotal: int = 0
+# карта «сырой регистр -> storage-слот»: все SSA-определения одного demoted/
+# структурного локала делят один слот, чтобы &x давал один адрес
+var ssixStoRawOff: [262144]int
+var ssixStoRawList: [8192]int
+var ssixStoRawN: int = 0
+# функция содержит SSIR_ASM: раскраска отключается, storage запрещён
+var ssixHasAsm: int = 0
 
 func ssixValOff(v: int) -> int
-    return -8 * (v - ssirFnVal0[ssixCurFn])
+    return 0 - ssixStoTotal - 8 * (v - ssirFnVal0[ssixCurFn])
+end
+
+# слот значения: storage-слот для ssirVSto-значений, иначе value-слот
+func ssixValOrStoOff(v: int) -> int
+    if v >= 1 && ssirVSto[v] == 1
+        return ssixStoOff[v]
+    end
+    return ssixValOff(v)
 end
 
 func ssixFrameSize() -> int
     var ms: int = ssirFnValN[ssixCurFn]
-    var fs: int = ((ms * 8 + 15) / 16) * 16
-    if fs < 8
-        fs = 8
+    var need: int = ssixStoTotal + ms * 8
+    if ssirFnRet[ssixCurFn] == SSIR_T_STRUCT
+        # push rbp; push r15; mov rbp,rsp: rbp ≡ 8 (mod 16), поэтому кадр
+        # обязан быть ≡ 8 (mod 16), чтобы rsp перед call был выровнен на 16.
+        return ((need + 7) / 16) * 16 + 8
     end
-    return fs
+    return ((need + 15) / 16) * 16
 end
 
 func ssixGpParamReg(k: int) -> int
@@ -52,28 +73,269 @@ func ssixGpParamReg(k: int) -> int
     if k == 5
         return 9
     end
-    return 1
+    # k >= 6 передаётся на стеке ([rbp+16+8*(k-6)], для struct-return +8)
+    return 0 - 1
+end
+
+# mov [rbp+off], r64 с корректным REX.R для r8/r9
+func ssixStoreGpBP(r: int, off: int)
+    var rex: int = 0x48
+    if r >= 8
+        rex = rex + 4
+    end
+    if off >= -128 && off <= 127
+        emit8(rex)
+        emit8(0x89)
+        emit8(0x45 | ((r & 7) << 3))
+        emit8(off & 0xFF)
+    else
+        emit8(rex)
+        emit8(0x89)
+        emit8(0x85 | ((r & 7) << 3))
+        emit32(off)
+    end
+end
+
+# mov r64, [rbp+off] с корректным REX.R для r8/r9
+func ssixLoadGpBP(r: int, off: int)
+    var rex: int = 0x48
+    if r >= 8
+        rex = rex + 4
+    end
+    if off >= -128 && off <= 127
+        emit8(rex)
+        emit8(0x8B)
+        emit8(0x45 | ((r & 7) << 3))
+        emit8(off & 0xFF)
+    else
+        emit8(rex)
+        emit8(0x8B)
+        emit8(0x85 | ((r & 7) << 3))
+        emit32(off)
+    end
+end
+
+# lea r64, [rbp+off] (REX.R для r>=8)
+func ssixLeaBP(r: int, off: int)
+    var rex: int = 0x48
+    if r >= 8
+        rex = rex + 4
+    end
+    if off >= -128 && off <= 127
+        emit8(rex)
+        emit8(0x8D)
+        emit8(0x45 | ((r & 7) << 3))
+        emit8(off & 0xFF)
+    else
+        emit8(rex)
+        emit8(0x8D)
+        emit8(0x85 | ((r & 7) << 3))
+        emit32(off)
+    end
+end
+
+# общий mov reg <-> [base+disp] для 8/4/2/1 байт (base 0..15, disp32)
+func ssixMemOp(store: int, width: int, reg: int, base: int, disp: int)
+    var rexW: int = 0
+    var rexR: int = 0
+    var rexB: int = 0
+    var needRex: int = 0
+    if reg >= 8
+        rexR = 4
+    end
+    if base >= 8
+        rexB = 1
+    end
+    if width == 8
+        rexW = 8
+        needRex = 1
+    else
+        if width == 1
+            if reg >= 4
+                needRex = 1
+            end
+        end
+    end
+    if rexR != 0 || rexB != 0 || rexW != 0
+        needRex = 1
+    end
+    if width == 2
+        emit8(0x66)
+    end
+    if needRex != 0
+        emit8(0x40 | rexW | rexR | rexB)
+    end
+    if store == 1
+        if width == 1
+            emit8(0x88)
+        else
+            emit8(0x89)
+        end
+    else
+        if width == 1
+            emit8(0x8A)
+        else
+            emit8(0x8B)
+        end
+    end
+    var b7: int = base & 7
+    var r7: int = reg & 7
+    var mod: int = 0
+    if disp == 0 && b7 != 5
+        mod = 0
+    else
+        if disp >= -128 && disp <= 127
+            mod = 1
+        else
+            mod = 2
+        end
+    end
+    emit8((mod << 6) | (r7 << 3) | b7)
+    if b7 == 4
+        emit8(0x24)
+    end
+    if mod == 1
+        emit8(disp & 0xFF)
+    else
+        if mod == 2
+            emit32(disp)
+        end
+    end
+end
+
+# копия size байт из [srcBase+srcDisp] в [dstBase+dstDisp] заданным scratch-регистром
+func ssixCopyMemReg(dstBase: int, dstDisp: int, srcBase: int, srcDisp: int, size: int, tr: int) -> int
+    if size <= 0
+        return 0
+    end
+    var rem: int = size
+    var off: int = 0
+    while rem >= 8
+        ssixMemOp(0, 8, tr, srcBase, srcDisp + off)
+        ssixMemOp(1, 8, tr, dstBase, dstDisp + off)
+        off = off + 8
+        rem = rem - 8
+    end
+    while rem >= 4
+        ssixMemOp(0, 4, tr, srcBase, srcDisp + off)
+        ssixMemOp(1, 4, tr, dstBase, dstDisp + off)
+        off = off + 4
+        rem = rem - 4
+    end
+    while rem >= 2
+        ssixMemOp(0, 2, tr, srcBase, srcDisp + off)
+        ssixMemOp(1, 2, tr, dstBase, dstDisp + off)
+        off = off + 2
+        rem = rem - 2
+    end
+    while rem >= 1
+        ssixMemOp(0, 1, tr, srcBase, srcDisp + off)
+        ssixMemOp(1, 1, tr, dstBase, dstDisp + off)
+        off = off + 1
+        rem = rem - 1
+    end
+    return 0
+end
+
+# копия size байт из [srcBase+srcDisp] в [dstBase+dstDisp] чанками 8/4/2/1
+func ssixCopyMem(dstBase: int, dstDisp: int, srcBase: int, srcDisp: int, size: int) -> int
+    if size <= 0
+        return 0
+    end
+    var tr: int = ssixAllocTmp()
+    if tr < 0
+        return 1
+    end
+    ssixCopyMemReg(dstBase, dstDisp, srcBase, srcDisp, size, tr)
+    freeReg(tr)
+    return 0
+end
+
+# размер возвращаемой структуры функции fi (0 -> 8)
+func ssixStructRetSize(fi: int) -> int
+    var fid: int = ssirFnFid[fi]
+    var tp: int = cgFAddr(fid, 3)
+    var sz: int = cgStructTypeSize(tp)
+    if sz <= 0
+        sz = 8
+    end
+    return sz
+end
+
+func ssixPushReg(r: int)
+    if r >= 8
+        emit8(0x41)
+        emit8(0x50 + (r & 7))
+    else
+        emit8(0x50 + r)
+    end
+end
+
+func ssixPopReg(r: int)
+    if r >= 8
+        emit8(0x41)
+        emit8(0x58 + (r & 7))
+    else
+        emit8(0x58 + r)
+    end
+end
+
+func ssixSubRsp(v: int)
+    if v <= 0
+        return
+    end
+    if v <= 127
+        emit8(0x48)
+        emit8(0x83)
+        emit8(0xEC)
+        emit8(v)
+    else
+        emit8(0x48)
+        emit8(0x81)
+        emit8(0xEC)
+        emit32(v)
+    end
+end
+
+func ssixAddRsp(v: int)
+    if v <= 0
+        return
+    end
+    if v <= 127
+        emit8(0x48)
+        emit8(0x83)
+        emit8(0xC4)
+        emit8(v)
+    else
+        emit8(0x48)
+        emit8(0x81)
+        emit8(0xC4)
+        emit32(v)
+    end
 end
 
 
 # ===== графовая аллокация: раскраска интервалов значений =====
 # SSA-значения получают регистры-цвета из пула по результатам раскраски
 # интерферирующих интервалов (def..last); цвет 0 = спилл в слот (off).
-var ssixColG: [4096]int
-var ssixColDef: [4096]int
-var ssixColLast: [4096]int
-var ssixBlkEnd: [16384]int
-var ssixBlkStart: [16384]int
-var ssixColVal: [4096]int
+var ssixColG: [262144]int
+var ssixColDef: [262144]int
+var ssixColLast: [262144]int
+var ssixBlkEnd: [262144]int
+var ssixBlkStart: [262144]int
+var ssixColVal: [262144]int
 var ssixColValN: int
 var ssixGPCols: [6]int
+var ssixColGPass: [262144]int   # снимок раскраски на входе в первый блок
+var ssixPhiDst: [262144]int     # phi-назначения: не флашатся на выходе блока
 
 func ssixColReset()
     var i: int = 0
-    while i < 4096
+    while i < 262144
         ssixColG[i] = 0
         ssixColDef[i] = 0
         ssixColLast[i] = 0
+        ssixPhiDst[i] = 0
         i = i + 1
     end
     ssixColValN = 0
@@ -87,6 +349,10 @@ end
 
 # true если какое-то цветовое значение в регистре r
 func ssixColHas(r: int) -> int
+    if r == 0
+        # цвет 0 — sentinel «без цвета/спилл», rax всегда доступен как temp
+        return 0
+    end
     var i: int = 0
     while i < ssixColValN
         if ssixColG[ssixColVal[i]] == r
@@ -171,13 +437,33 @@ func ssixGpGet(v: int) -> int
     end
     var r: int = ssixAllocTmp()
     if r >= 0
-        emitLoadRegFromBP64(r, ssixValOff(v))
+        if v >= 1 && ssirVSto[v] == 1
+            ssixLoadGpBP(r, ssixStoOff[v])
+        else
+            emitLoadRegFromBP64(r, ssixValOff(v))
+        end
     end
     return r
 end
 
+# загрузить значение v (value-слот или storage-слот) в заданный r64
+func ssixLoadValInto(v: int, r: int)
+    if v >= 1 && ssirVSto[v] == 1
+        ssixLoadGpBP(r, ssixStoOff[v])
+    else
+        ssixLoadGpBP(r, ssixValOff(v))
+    end
+end
+
 # результат: d <- r; t=1 -> r временный (freeReg)
 func ssixGpPut(d: int, r: int, t: int)
+    if d >= 1 && ssirVSto[d] == 1 && ssixColG[d] == 0
+        ssixStoreGpBP(r, ssixStoOff[d])
+        if t != 0
+            freeReg(r)
+        end
+        return
+    end
     var c: int = ssixColG[d]
     if c != 0
         if r != c
@@ -230,12 +516,22 @@ func ssixMarkUses(ip: int, seq: int)
         ssixMarkUse(ssirA[ip], seq)
     else if op == SSIR_ARG
         ssixMarkUse(ssirB[ip], seq)
+    else if op == SSIR_LOAD
+        # базовый указатель живёт до загрузки [A + imm]
+        ssixMarkUse(ssirA[ip], seq)
+    else if op == SSIR_LADDR
+        ssixMarkUse(ssirA[ip], seq)
+    else if op == SSIR_STORE
+        # базовый указатель и значение используются до хранения
+        ssixMarkUse(ssirA[ip], seq)
+        ssixMarkUse(ssirC[ip], seq)
     end
 end
 
 # проход 1+2: defIdx/lastIdx по SSA-инструкциям + раскраска интервалов
 func ssixColPass(fi: int)
     ssixColReset()
+    ssixHasAsm = 0
     var seq: int = 0
     var b: int = 0
     while b < ssirFnBN[fi]
@@ -246,21 +542,26 @@ func ssixColPass(fi: int)
             seq = seq + 1
             ssixSeq[ip] = seq
             var op: int = ssirOp[ip]
+            if op == SSIR_ASM
+                ssixHasAsm = 1
+            end
             var isF: int = 0
             if op == SSIR_FCONST
                 isF = 1
             else if ssirType[ip] == SSIR_T_FLOAT
                 isF = 1
             end
-            if op == SSIR_CONST || op == SSIR_FCONST || op == SSIR_STR || op == SSIR_BIN || op == SSIR_CMP || op == SSIR_UN || op == SSIR_CALL || op == SSIR_MOV || op == SSIR_PARAM
+            if op == SSIR_CONST || op == SSIR_FCONST || op == SSIR_STR || op == SSIR_BIN || op == SSIR_CMP || op == SSIR_UN || op == SSIR_CALL || op == SSIR_MOV || op == SSIR_PARAM || op == SSIR_LADDR || op == SSIR_GADDR || op == SSIR_LOAD || op == SSIR_FREF
                 var d: int = ssirDst[ip]
                 if d != 0
                     if ssixColDef[d] == 0
                         ssixColDef[d] = seq
                     end
-                    if isF == 0 && ssixColValN < 4096
-                        ssixColVal[ssixColValN] = d
-                        ssixColValN = ssixColValN + 1
+                    if isF == 0 && ssixColValN < 262144
+                        if ssirVSto[d] == 0
+                            ssixColVal[ssixColValN] = d
+                            ssixColValN = ssixColValN + 1
+                        end
                     end
                 end
             end
@@ -306,13 +607,14 @@ func ssixColPass(fi: int)
         var p: int = ssirBPhiHead[pb]
         while p >= 0
             var pd: int = ssirPhiDst[p]
-            if pd != 0
-                if ssixColValN < 4096
+            if pd != 0 && ssirVSto[pd] == 0
+                if ssixColValN < 262144
                     ssixColVal[ssixColValN] = pd
                     ssixColValN = ssixColValN + 1
                 end
                 ssixColDef[pd] = 1
                 ssixColLast[pd] = 1000000
+                ssixPhiDst[pd] = 1
             end
             var rin: int = ssirPhiInHead[p]
             while rin >= 0
@@ -329,36 +631,39 @@ func ssixColPass(fi: int)
         end
         b = b + 1
     end
-    # раскраска: по defIdx — первый свободный цвет, где нет активного u
-    var k: int = 0
-    while k < ssixColValN
-        var v: int = ssixColVal[k]
-        var d: int = ssixColDef[v]
-        if d == 0
-            d = 1
-        end
-        if ssixColLast[v] < d
-            ssixColLast[v] = d
-        end
-        var c: int = 0
-        while c < 6
-            var r: int = ssixGPCols[c]
-            var taken: int = 0
-            var u: int = 0
-            while u < ssixColValN
-                var uv: int = ssixColVal[u]
-                if uv != v && ssixColG[uv] == r && ssixColLast[uv] >= d
-                    taken = 1
+    # раскраска: по defIdx — первый свободный цвет, где нет активного u.
+    # В функции с asm раскраска отключена: все значения memory-resident.
+    if ssixHasAsm == 0
+        var k: int = 0
+        while k < ssixColValN
+            var v: int = ssixColVal[k]
+            var d: int = ssixColDef[v]
+            if d == 0
+                d = 1
+            end
+            if ssixColLast[v] < d
+                ssixColLast[v] = d
+            end
+            var c: int = 1
+            while c < 6
+                var r: int = ssixGPCols[c]
+                var taken: int = 0
+                var u: int = 0
+                while u < ssixColValN
+                    var uv: int = ssixColVal[u]
+                    if uv != v && ssixColG[uv] == r && ssixColLast[uv] >= d
+                        taken = 1
+                    end
+                    u = u + 1
                 end
-                u = u + 1
+                if taken == 0
+                    ssixColG[v] = r
+                    c = 6
+                end
+                c = c + 1
             end
-            if taken == 0
-                ssixColG[v] = r
-                c = 6
-            end
-            c = c + 1
+            k = k + 1
         end
-        k = k + 1
     end
 end
 
@@ -370,7 +675,7 @@ var ssixGvnKeyN: int = 0
 var ssixGvnKey: [262144]int
 var ssixGvnVal: [262144]int
 var ssixGvnDefBlk: [262144]int
-var ssixDead: [262144]int
+var ssixDead: [1048576]int
 var ssixUseCnt: [262144]int
 var ssixMseKey: [262144]int
 var ssixMseVal: [262144]int
@@ -384,6 +689,449 @@ func ssixCstIs(v: int) -> int
     return 0
 end
 
+# ===================== Оптимизация SSA: SCCP (Wegman–Zadeck) =====================
+# Sparse conditional constant propagation: два списка задач (W — блоки,
+# P — phi-узлы), латтица значения 0=TOP/1=CONST/2=BOTTOM и исполнимость
+# блоков с рёбрами считаются одновременно. BRZ с константным условием
+# помечает только взятого преемника (это и есть удаление мёртвых ветвей),
+# с BOTTOM — обоих, с TOP — откладывается до разрешения условия; phi
+# встречается только по входам от исполнимых преемников. Применение —
+# только после достижения неподвижной точки, иначе откат без изменений IR.
+var ssixScLat: [262144]int       # латтица SSA-значения (0/1/2)
+var ssixScVal: [262144]int       # константа при состоянии CONST
+var ssixScEx: [262144]int         # исполнимость блока
+var ssixScIBlk: [1048576]int      # блок, содержащий инструкцию
+var ssixScUseHead: [262144]int   # голова списка пользователей значения
+var ssixScUse: [1048576]int      # пользователь: >0 — инструкция, <0 — phi (-(p+1))
+var ssixScUseNext: [1048576]int
+var ssixScUseN: int = 0
+var ssixScW: [262144]int          # W: блоки (стек с дедупликацией)
+var ssixScWN: int = 0
+var ssixScWIn: [262144]int
+var ssixScP: [65536]int          # P: phi-узлы (стек с дедупликацией)
+var ssixScPN: int = 0
+var ssixScPIn: [65536]int
+var ssixScNSt: int = 0           # результат ssixScEval: состояние
+var ssixScNVal: int = 0          # результат ssixScEval: значение
+var ssixScAbort: int = 0         # переполнение/лимит — применять нельзя
+
+func ssixScPushW(b: int)
+    if b < 0 || b >= 262144
+        ssixScAbort = 1
+        return
+    end
+    if ssixScWIn[b] == 0
+        ssixScWIn[b] = 1
+        ssixScW[ssixScWN] = b
+        ssixScWN = ssixScWN + 1
+    end
+end
+
+func ssixScPushP(p: int)
+    if p < 0 || p >= 65536
+        ssixScAbort = 1
+        return
+    end
+    if ssixScPIn[p] == 0
+        ssixScPIn[p] = 1
+        ssixScP[ssixScPN] = p
+        ssixScPN = ssixScPN + 1
+    end
+end
+
+func ssixScAddUse(v: int, u: int)
+    if v < 1 || v >= 262144
+        return
+    end
+    if ssixScUseN >= 1048576
+        ssixScAbort = 1
+        return
+    end
+    var n: int = ssixScUseN
+    ssixScUseN = ssixScUseN + 1
+    ssixScUse[n] = u
+    ssixScUseNext[n] = ssixScUseHead[v]
+    ssixScUseHead[v] = n
+end
+
+# фиксация нового состояния значения и постановка всех его пользователей
+func ssixScSet(v: int, st: int, val: int)
+    ssixScLat[v] = st
+    ssixScVal[v] = val
+    if st == 1
+        ssixCstHas[v] = 1
+        ssixCstVal[v] = val
+    else
+        ssixCstHas[v] = 0
+    end
+    var n: int = ssixScUseHead[v]
+    while n >= 0
+        var u: int = ssixScUse[n]
+        if u > 0
+            var pb: int = ssixScIBlk[u]
+            if ssixScEx[pb] == 1
+                ssixScPushW(pb)
+            end
+        else
+            var pp: int = 0 - u - 1
+            if ssixScEx[ssirPhiBlock[pp]] == 1
+                ssixScPushP(pp)
+            end
+        end
+        n = ssixScUseNext[n]
+    end
+end
+
+# оценка инструкции: новое состояние латтицы dst (0=TOP, 1=CONST, 2=BOTTOM)
+func ssixScEval(ip: int)
+    ssixScNSt = 2
+    ssixScNVal = 0
+    var dst: int = ssirDst[ip]
+    if dst == 0
+        return
+    end
+    if ssirVType[dst] == SSIR_T_FLOAT
+        return
+    end
+    var op: int = ssirOp[ip]
+    if op == SSIR_CONST
+        ssixScNSt = 1
+        ssixScNVal = ssirImm[ip]
+        return
+    end
+    if op == SSIR_MOV
+        var sa: int = ssirA[ip]
+        if sa >= 1 && sa < 262144
+            ssixScNSt = ssixScLat[sa]
+            ssixScNVal = ssixScVal[sa]
+        end
+        return
+    end
+    if op == SSIR_BIN || op == SSIR_CMP
+        var sa: int = ssirA[ip]
+        var sb: int = ssirB[ip]
+        if sa < 1 || sa >= 262144 || sb < 1 || sb >= 262144
+            return
+        end
+        if ssixScLat[sa] == 0 || ssixScLat[sb] == 0
+            ssixScNSt = 0
+            return
+        end
+        if ssixScLat[sa] == 2 || ssixScLat[sb] == 2
+            return
+        end
+        if ssixFoldOne(ip) == 1
+            ssixScNSt = 1
+            ssixScNVal = ssixFoldRes
+        end
+        return
+    end
+    if op == SSIR_UN
+        var sa: int = ssirA[ip]
+        if sa < 1 || sa >= 262144
+            return
+        end
+        if ssixScLat[sa] == 0
+            ssixScNSt = 0
+            return
+        end
+        if ssixScLat[sa] == 2
+            return
+        end
+        if ssixFoldOne(ip) == 1
+            ssixScNSt = 1
+            ssixScNVal = ssixFoldRes
+        end
+        return
+    end
+    # CALL/BCALL/PARAM/ALOAD/STR/FCONST и прочие — не константы (BOTTOM)
+end
+
+# отметить преемника исполнимым и поставить его phi-узлы в список P
+func ssixScMark(s: int)
+    if s < 0 || s >= 262144
+        ssixScAbort = 1
+        return
+    end
+    if ssixScEx[s] == 0
+        ssixScEx[s] = 1
+        ssixScPushW(s)
+    end
+    var p: int = ssirBPhiHead[s]
+    while p >= 0
+        ssixScPushP(p)
+        p = ssirPhiNext[p]
+    end
+end
+
+# обработать блок: оценить инструкции и исполнимость исходящих рёбер
+func ssixScProc(b: int)
+    var ip: int = ssirBHead[b]
+    while ip != 0
+        var op: int = ssirOp[ip]
+        if op == SSIR_BR || op == SSIR_BRZ || op == SSIR_RET
+            if op == SSIR_BR
+                ssixScMark(ssirId[ip])
+            else
+                if op == SSIR_BRZ
+                    var c: int = ssirA[ip]
+                    var cst: int = 0
+                    if c >= 1 && c < 262144
+                        cst = ssixScLat[c]
+                    end
+                    if cst == 1
+                        if ssixScVal[c] != 0
+                            ssixScMark(ssirB[ip])
+                        else
+                            ssixScMark(ssirId[ip])
+                        end
+                    else
+                        if cst == 2
+                            ssixScMark(ssirB[ip])
+                            ssixScMark(ssirId[ip])
+                        end
+                        # TOP: условие ещё не вычислено — рёбра откладываются
+                    end
+                end
+            end
+        else
+            var dst: int = ssirDst[ip]
+            if dst != 0
+                ssixScEval(ip)
+                if ssixScNSt != ssixScLat[dst] || (ssixScNSt == 1 && ssixScVal[dst] != ssixScNVal)
+                    ssixScSet(dst, ssixScNSt, ssixScNVal)
+                end
+            end
+        end
+        ip = ssirBNext[ip]
+    end
+end
+
+# пересчитать phi: встреча только по входам от исполнимых преемников
+func ssixScProcPhi(p: int)
+    var st: int = 0
+    var val: int = 0
+    var r: int = ssirPhiInHead[p]
+    while r >= 0
+        if ssixScEx[ssirPhiInBlock[r]] == 1
+            var iv: int = ssirPhiInVal[r]
+            if iv >= 1 && iv < 262144
+                var s2: int = ssixScLat[iv]
+                if s2 == 1
+                    if st == 0
+                        st = 1
+                        val = ssixScVal[iv]
+                    else
+                        if st == 1 && val != ssixScVal[iv]
+                            st = 2
+                            val = 0
+                        end
+                    end
+                else
+                    if s2 == 2
+                        st = 2
+                        val = 0
+                    end
+                end
+            end
+        end
+        r = ssirPhiInNext[r]
+    end
+    var d: int = ssirPhiDst[p]
+    if d >= 1 && d < 262144
+        if st != ssixScLat[d]
+            ssixScSet(d, st, val)
+        end
+    end
+end
+
+func ssixOptSCCP(fi: int) -> int
+    var base: int = ssirFnVal0[fi]
+    var cnt: int = ssirFnValN[fi]
+    var b0: int = ssirFnB0[fi]
+    var bn: int = ssirFnBN[fi]
+    var k: int = 0
+    # ssirNewVal нумерует с base+1 по base+cnt включительно, поэтому
+    # сброс идёт по [base, base+cnt]: иначе последнее значение (head=0 из
+    # .bss) даёт самозамыкающийся список пользователей и обход не кончается
+    while k <= cnt
+        ssixScLat[base + k] = 0
+        ssixScVal[base + k] = 0
+        ssixCstHas[base + k] = 0
+        ssixCstVal[base + k] = 0
+        ssixScUseHead[base + k] = 0 - 1
+        k = k + 1
+    end
+    var b: int = 0
+    while b < bn
+        ssixScEx[b0 + b] = 0
+        ssixScWIn[b0 + b] = 0
+        b = b + 1
+    end
+    k = 0
+    while k < ssirFnPhiN[fi]
+        ssixScPIn[ssirFnPhi0[fi] + k] = 0
+        k = k + 1
+    end
+    ssixScWN = 0
+    ssixScPN = 0
+    ssixScUseN = 0
+    ssixScAbort = 0
+    # списки пользователей: инструкции и phi-узлы, читающие значение
+    b = 0
+    while b < bn
+        var bb: int = b0 + b
+        if ssirBReach[bb] == 1
+            var ip: int = ssirBHead[bb]
+            while ip != 0
+                ssixScIBlk[ip] = bb
+                var op: int = ssirOp[ip]
+                if op == SSIR_MOV || op == SSIR_UN || op == SSIR_BRZ || op == SSIR_RET
+                    ssixScAddUse(ssirA[ip], ip)
+                end
+                if op == SSIR_BIN || op == SSIR_CMP || op == SSIR_ALOAD
+                    ssixScAddUse(ssirA[ip], ip)
+                    ssixScAddUse(ssirB[ip], ip)
+                end
+                if op == SSIR_ARG
+                    ssixScAddUse(ssirB[ip], ip)
+                end
+                if op == SSIR_ASTORE
+                    ssixScAddUse(ssirA[ip], ip)
+                    ssixScAddUse(ssirB[ip], ip)
+                    ssixScAddUse(ssirC[ip], ip)
+                end
+                if op == SSIR_LADDR
+                    # LADDR читает адрес слота значения A
+                    ssixScAddUse(ssirA[ip], ip)
+                end
+                if op == SSIR_LOAD
+                    # LOAD читает [A + imm]: база живёт
+                    ssixScAddUse(ssirA[ip], ip)
+                end
+                if op == SSIR_STORE
+                    # STORE: база A и значение C живут
+                    ssixScAddUse(ssirA[ip], ip)
+                    ssixScAddUse(ssirC[ip], ip)
+                end
+                ip = ssirBNext[ip]
+            end
+            var p: int = ssirBPhiHead[bb]
+            while p >= 0
+                var r: int = ssirPhiInHead[p]
+                while r >= 0
+                    ssixScAddUse(ssirPhiInVal[r], 0 - p - 1)
+                    r = ssirPhiInNext[r]
+                end
+                p = ssirPhiNext[p]
+            end
+        end
+        b = b + 1
+    end
+    if ssixScAbort != 0
+        return 0
+    end
+    # старт: точка входа исполнима
+    var entry: int = ssirFnEntry[fi]
+    ssixScEx[entry] = 1
+    ssixScPushW(entry)
+    var guard: int = 0
+    var cap: int = (ssixScUseN + ssirFnPhiN[fi] + bn) * 16 + 4096
+    while ssixScAbort == 0 && (ssixScWN > 0 || ssixScPN > 0)
+        guard = guard + 1
+        if guard > cap
+            ssixScAbort = 1
+        else
+            if ssixScWN > 0
+                ssixScWN = ssixScWN - 1
+                var wb: int = ssixScW[ssixScWN]
+                ssixScWIn[wb] = 0
+                ssixScProc(wb)
+            else
+                ssixScPN = ssixScPN - 1
+                var wp: int = ssixScP[ssixScPN]
+                ssixScPIn[wp] = 0
+                ssixScProcPhi(wp)
+            end
+        end
+    end
+    if ssixScAbort != 0
+        return 0
+    end
+    # неподвижная точка: у исполнимых блоков не должно остаться TOP-условий
+    # и TOP-значений — иначе рёбра/встречи неполны, применять нельзя
+    b = 0
+    while b < bn
+        var bb: int = b0 + b
+        if ssixScEx[bb] == 1
+            var ip: int = ssirBHead[bb]
+            while ip != 0
+                var dst: int = ssirDst[ip]
+                if dst != 0 && ssixScLat[dst] == 0
+                    return 0
+                end
+                if ssirOp[ip] == SSIR_BRZ
+                    var c: int = ssirA[ip]
+                    if c < 1 || c >= 262144 || ssixScLat[c] == 0
+                        return 0
+                    end
+                end
+                ip = ssirBNext[ip]
+            end
+            var p: int = ssirBPhiHead[bb]
+            while p >= 0
+                var d: int = ssirPhiDst[p]
+                if d >= 1 && d < 262144 && ssixScLat[d] == 0
+                    return 0
+                end
+                p = ssirPhiNext[p]
+            end
+        end
+        b = b + 1
+    end
+    # применяем: константные MOV/BIN/UN/CMP -> CONST, константный BRZ -> BR,
+    # неисполнимые блоки исключаем из обхода (ssirBReach = 0)
+    b = 0
+    while b < bn
+        var bb: int = b0 + b
+        if ssixScEx[bb] == 1
+            var ip: int = ssirBHead[bb]
+            while ip != 0
+                var op: int = ssirOp[ip]
+                var dst: int = ssirDst[ip]
+                if dst != 0 && ssixScLat[dst] == 1
+                    if op == SSIR_MOV || op == SSIR_BIN || op == SSIR_UN || op == SSIR_CMP
+                        ssirOp[ip] = SSIR_CONST
+                        ssirImm[ip] = ssixScVal[dst]
+                        ssirA[ip] = 0
+                        ssirB[ip] = 0
+                        ssirC[ip] = 0
+                    end
+                end
+                if op == SSIR_BRZ
+                    var c: int = ssirA[ip]
+                    if c >= 1 && c < 262144 && ssixScLat[c] == 1
+                        var tgt: int = ssirId[ip]
+                        if ssixScVal[c] != 0
+                            tgt = ssirB[ip]
+                        end
+                        ssirOp[ip] = SSIR_BR
+                        ssirB[ip] = tgt
+                        ssirId[ip] = tgt
+                        ssirA[ip] = 0
+                        ssirC[ip] = 0
+                    end
+                end
+                ip = ssirBNext[ip]
+            end
+        else
+            ssirBReach[bb] = 0
+        end
+        b = b + 1
+    end
+    return 0
+end
+
 # ===================== Оптимизация SSA: constant propagation + folding (порт из C++ IRSSA ssaConstFold) =====================
 # Чистые BIN/CMP/MOV/UN с известными константами переписываются в CONST.
 func ssixFoldOne(i: int) -> int
@@ -392,7 +1140,7 @@ func ssixFoldOne(i: int) -> int
     if dst == 0
         return 0
     end
-    if ssirRVType[dst] == SSIR_T_FLOAT
+    if ssirVType[dst] == SSIR_T_FLOAT
         return 0
     end
     if op == SSIR_CONST
@@ -572,7 +1320,9 @@ func ssixOptConstFold(fi: int) -> int
     var base: int = ssirFnVal0[fi]
     var cnt: int = ssirFnValN[fi]
     var k: int = 0
-    while k < cnt
+    # диапазон включает base+cnt (последнее значение rename): иначе его
+    # ssixCstHas остаётся от предыдущей функции и fold читает чужую константу
+    while k <= cnt
         var v: int = base + k
         ssixCstHas[v] = 0
         ssixCstVal[v] = 0
@@ -678,6 +1428,7 @@ func ssixOptBranchFold(fi: int) -> int
 end
 
 func ssixDomBlock(a: int, b: int) -> int
+    eprintln("DOM-ENTER")
     var x: int = b
     while x != a
         if x == 0 - 1
@@ -733,7 +1484,7 @@ func ssixOptGVN(fi: int) -> int
                     var op4: int = ssirOp[ii2]
                     if op4 == SSIR_BIN || op4 == SSIR_CMP || op4 == SSIR_UN || op4 == SSIR_MOV
                         var d4: int = ssirDst[ii2]
-                        if d4 != 0
+                        if d4 != 0 && ssirVSto[d4] == 0
                             var key4: int = 0
                             if op4 == SSIR_MOV
                                 key4 = SSIR_MOV * 68719476736 + ssirA[ii2] * 262144
@@ -753,7 +1504,7 @@ func ssixOptGVN(fi: int) -> int
                                 end
                                 tk = tk + 1
                             end
-                            if found2 != 0 - 1 && found2 != d4 && ssixDomBlock(ssixGvnDefBlk[found2], gb2) == 1
+                            if found2 != 0 - 1 && found2 != d4 && ssirVSto[found2] == 0 && ssixDomBlock(ssixGvnDefBlk[found2], gb2) == 1
                                 var us: int = ssirBHead[gb2]
                                 while us != 0
                                     if us != ii2
@@ -825,10 +1576,10 @@ func ssixOptMemCSE(fi: int) -> int
                 var mk: int = 0
                 while ii3 != 0
                     var top3: int = ssirOp[ii3]
-                    if top3 == SSIR_ASTORE || top3 == SSIR_CALL || top3 == SSIR_BCALL || top3 == SSIR_RET
+                    if top3 == SSIR_ASTORE || top3 == SSIR_CALL || top3 == SSIR_BCALL || top3 == SSIR_RET || top3 == SSIR_STORE || top3 == SSIR_ASM
                         mk = 0
                     end
-                    if top3 == SSIR_ALOAD
+                    if top3 == SSIR_ALOAD && ssirVSto[ssirDst[ii3]] == 0
                         var lk: int = ssirA[ii3] * 262144 + ssirB[ii3]
                         var lt: int = 0
                         var foundL: int = 0 - 1
@@ -838,7 +1589,7 @@ func ssixOptMemCSE(fi: int) -> int
                             end
                             lt = lt + 1
                         end
-                        if foundL != 0 - 1 && foundL != ssirDst[ii3]
+                        if foundL != 0 - 1 && foundL != ssirDst[ii3] && ssirVSto[foundL] == 0
                             var us2: int = ssirBHead[mb]
                             while us2 != 0
                                 if us2 != ii3
@@ -919,75 +1670,96 @@ func ssixOptDCE(fi: int) -> int
                         if b2 >= ssirFnVal0[fi] && b2 < ssirFnVal0[fi] + ssirFnValN[fi]
                             ssixUseCnt[b2] = ssixUseCnt[b2] + 1
                         end
-                    else
-                        if top5 == SSIR_CMP
-                            var b20: int = ssirA[ii5]
-                            var b21: int = ssirB[ii5]
-                            if b20 >= ssirFnVal0[fi] && b20 < ssirFnVal0[fi] + ssirFnValN[fi]
-                                ssixUseCnt[b20] = ssixUseCnt[b20] + 1
-                            end
-                            if b21 >= ssirFnVal0[fi] && b21 < ssirFnVal0[fi] + ssirFnValN[fi]
-                                ssixUseCnt[b21] = ssixUseCnt[b21] + 1
-                            end
+                    end
+                    if top5 == SSIR_CMP
+                        var b20: int = ssirA[ii5]
+                        var b21: int = ssirB[ii5]
+                        if b20 >= ssirFnVal0[fi] && b20 < ssirFnVal0[fi] + ssirFnValN[fi]
+                            ssixUseCnt[b20] = ssixUseCnt[b20] + 1
                         end
-                        if top5 == SSIR_MOV || top5 == SSIR_UN
-                            var b3: int = ssirA[ii5]
-                            if b3 >= ssirFnVal0[fi] && b3 < ssirFnVal0[fi] + ssirFnValN[fi]
-                                ssixUseCnt[b3] = ssixUseCnt[b3] + 1
-                            end
+                        if b21 >= ssirFnVal0[fi] && b21 < ssirFnVal0[fi] + ssirFnValN[fi]
+                            ssixUseCnt[b21] = ssixUseCnt[b21] + 1
                         end
-                        if top5 == SSIR_RET
-                            var b4: int = ssirA[ii5]
-                            if b4 >= ssirFnVal0[fi] && b4 < ssirFnVal0[fi] + ssirFnValN[fi]
-                                ssixUseCnt[b4] = ssixUseCnt[b4] + 1
-                            end
+                    end
+                    if top5 == SSIR_MOV || top5 == SSIR_UN
+                        var b3: int = ssirA[ii5]
+                        if b3 >= ssirFnVal0[fi] && b3 < ssirFnVal0[fi] + ssirFnValN[fi]
+                            ssixUseCnt[b3] = ssixUseCnt[b3] + 1
                         end
-                        if top5 == SSIR_BRZ
-                            var b5: int = ssirA[ii5]
-                            if b5 >= ssirFnVal0[fi] && b5 < ssirFnVal0[fi] + ssirFnValN[fi]
-                                ssixUseCnt[b5] = ssixUseCnt[b5] + 1
-                            end
+                    end
+                    if top5 == SSIR_RET
+                        var b4: int = ssirA[ii5]
+                        if b4 >= ssirFnVal0[fi] && b4 < ssirFnVal0[fi] + ssirFnValN[fi]
+                            ssixUseCnt[b4] = ssixUseCnt[b4] + 1
                         end
-                        if top5 == SSIR_BCALL || top5 == SSIR_CALL
-                            var b6: int = ssirB[ii5]
-                            var b24: int = 0
-                            while b24 < b6
-                                var b25: int = ssixArgVal[b24]
-                                if b25 >= ssirFnVal0[fi] && b25 < ssirFnVal0[fi] + ssirFnValN[fi]
-                                    ssixUseCnt[b25] = ssixUseCnt[b25] + 1
-                                end
-                                b24 = b24 + 1
-                            end
+                    end
+                    if top5 == SSIR_BRZ
+                        var b5: int = ssirA[ii5]
+                        if b5 >= ssirFnVal0[fi] && b5 < ssirFnVal0[fi] + ssirFnValN[fi]
+                            ssixUseCnt[b5] = ssixUseCnt[b5] + 1
                         end
-                        if top5 == SSIR_ARG
-                            var b26: int = ssirB[ii5]
-                            if b26 >= ssirFnVal0[fi] && b26 < ssirFnVal0[fi] + ssirFnValN[fi]
-                                ssixUseCnt[b26] = ssixUseCnt[b26] + 1
+                    end
+                    if top5 == SSIR_BCALL || top5 == SSIR_CALL
+                        var b6: int = ssirB[ii5]
+                        var b24: int = 0
+                        while b24 < b6
+                            var b25: int = ssixArgVal[b24]
+                            if b25 >= ssirFnVal0[fi] && b25 < ssirFnVal0[fi] + ssirFnValN[fi]
+                                ssixUseCnt[b25] = ssixUseCnt[b25] + 1
                             end
+                            b24 = b24 + 1
                         end
-                        if top5 == SSIR_ALOAD
-                            var b8: int = ssirA[ii5]
-                            var b9: int = ssirB[ii5]
-                            if b8 >= ssirFnVal0[fi] && b8 < ssirFnVal0[fi] + ssirFnValN[fi]
-                                ssixUseCnt[b8] = ssixUseCnt[b8] + 1
-                            end
-                            if b9 >= ssirFnVal0[fi] && b9 < ssirFnVal0[fi] + ssirFnValN[fi]
-                                ssixUseCnt[b9] = ssixUseCnt[b9] + 1
-                            end
+                    end
+                    if top5 == SSIR_ARG
+                        var b26: int = ssirB[ii5]
+                        if b26 >= ssirFnVal0[fi] && b26 < ssirFnVal0[fi] + ssirFnValN[fi]
+                            ssixUseCnt[b26] = ssixUseCnt[b26] + 1
                         end
-                        if top5 == SSIR_ASTORE
-                            var b7: int = ssirC[ii5]
-                            if b7 >= ssirFnVal0[fi] && b7 < ssirFnVal0[fi] + ssirFnValN[fi]
-                                ssixUseCnt[b7] = ssixUseCnt[b7] + 1
-                            end
-                            var b22: int = ssirA[ii5]
-                            var b23: int = ssirB[ii5]
-                            if b22 >= ssirFnVal0[fi] && b22 < ssirFnVal0[fi] + ssirFnValN[fi]
-                                ssixUseCnt[b22] = ssixUseCnt[b22] + 1
-                            end
-                            if b23 >= ssirFnVal0[fi] && b23 < ssirFnVal0[fi] + ssirFnValN[fi]
-                                ssixUseCnt[b23] = ssixUseCnt[b23] + 1
-                            end
+                    end
+                    if top5 == SSIR_ALOAD
+                        var b8: int = ssirA[ii5]
+                        var b9: int = ssirB[ii5]
+                        if b8 >= ssirFnVal0[fi] && b8 < ssirFnVal0[fi] + ssirFnValN[fi]
+                            ssixUseCnt[b8] = ssixUseCnt[b8] + 1
+                        end
+                        if b9 >= ssirFnVal0[fi] && b9 < ssirFnVal0[fi] + ssirFnValN[fi]
+                            ssixUseCnt[b9] = ssixUseCnt[b9] + 1
+                        end
+                    end
+                    if top5 == SSIR_ASTORE
+                        var b7: int = ssirC[ii5]
+                        if b7 >= ssirFnVal0[fi] && b7 < ssirFnVal0[fi] + ssirFnValN[fi]
+                            ssixUseCnt[b7] = ssixUseCnt[b7] + 1
+                        end
+                        var b22: int = ssirA[ii5]
+                        var b23: int = ssirB[ii5]
+                        if b22 >= ssirFnVal0[fi] && b22 < ssirFnVal0[fi] + ssirFnValN[fi]
+                            ssixUseCnt[b22] = ssixUseCnt[b22] + 1
+                        end
+                        if b23 >= ssirFnVal0[fi] && b23 < ssirFnVal0[fi] + ssirFnValN[fi]
+                            ssixUseCnt[b23] = ssixUseCnt[b23] + 1
+                        end
+                    end
+                    if top5 == SSIR_LADDR
+                        var b30: int = ssirA[ii5]
+                        if b30 >= ssirFnVal0[fi] && b30 < ssirFnVal0[fi] + ssirFnValN[fi]
+                            ssixUseCnt[b30] = ssixUseCnt[b30] + 1
+                        end
+                    end
+                    if top5 == SSIR_LOAD
+                        var b27: int = ssirA[ii5]
+                        if b27 >= ssirFnVal0[fi] && b27 < ssirFnVal0[fi] + ssirFnValN[fi]
+                            ssixUseCnt[b27] = ssixUseCnt[b27] + 1
+                        end
+                    end
+                    if top5 == SSIR_STORE
+                        var b28: int = ssirA[ii5]
+                        var b29: int = ssirC[ii5]
+                        if b28 >= ssirFnVal0[fi] && b28 < ssirFnVal0[fi] + ssirFnValN[fi]
+                            ssixUseCnt[b28] = ssixUseCnt[b28] + 1
+                        end
+                        if b29 >= ssirFnVal0[fi] && b29 < ssirFnVal0[fi] + ssirFnValN[fi]
+                            ssixUseCnt[b29] = ssixUseCnt[b29] + 1
                         end
                     end
                     ii5 = ssirBNext[ii5]
@@ -1029,7 +1801,7 @@ func ssixOptDCE(fi: int) -> int
                     if top7 == SSIR_BIN || top7 == SSIR_MOV || top7 == SSIR_UN || top7 == SSIR_CMP || top7 == SSIR_CONST
                         var dd7: int = ssirDst[ii7]
                         if dd7 != 0 && dd7 >= ssirFnVal0[fi] && dd7 < ssirFnVal0[fi] + ssirFnValN[fi]
-                            if ssixUseCnt[dd7] == 0
+                            if ssixUseCnt[dd7] == 0 && ssirVSto[dd7] == 0
                                 if ssixDead[ii7] == 0
                                     ssixDead[ii7] = 1
                                     changed = 1
@@ -1050,8 +1822,8 @@ end
 # ===================== Оптимизация SSA: LICM (порт из C++ IRSSA licm) =====================
 # Hoist loop-invariant pure computations into the loop preheader.
 
-var ssixLInBody: [16384]int
-var ssirLQueue: [16384]int
+var ssixLInBody: [262144]int
+var ssirLQueue: [262144]int
 var ssixLInv: [262144]int
 var ssixLDefInBody: [262144]int
 var ssixLPre: int = 0
@@ -1300,7 +2072,7 @@ func ssixLOptOneLoop(fi: int) -> int
                                     var ddM2: int = ssirDst[iM2]
                                     if ddM2 >= ssirFnVal0[fi]
                                         if ddM2 < ssirFnVal0[fi] + ssirFnValN[fi]
-                                            if ssixLInv[ddM2] == 0
+                                            if ssixLInv[ddM2] == 0 && ssirVSto[ddM2] == 0
                                                 if ssixLSourcesInv(fi, iM2) == 1
                                                     ssixLInv[ddM2] = 1
                                                     more = 1
@@ -1335,7 +2107,7 @@ func ssixLOptOneLoop(fi: int) -> int
                                             var ddM3: int = ssirDst[iM3]
                                             if ddM3 >= ssirFnVal0[fi]
                                                 if ddM3 < ssirFnVal0[fi] + ssirFnValN[fi]
-                                                    if ssixLInv[ddM3] == 1
+                                                    if ssixLInv[ddM3] == 1 && ssirVSto[ddM3] == 0
                                                         if ssixLDefInBody[ddM3] == 1
                                                             var readyM3: int = 1
                                                             var s1M3: int = ssirA[iM3]
@@ -1360,7 +2132,7 @@ func ssixLOptOneLoop(fi: int) -> int
                                                                     ssixInsertPreTerm(preH, SSIR_CONST, ddM3, 0, 0, 0, ssirImm[iM3], 0, ssirType[iM3])
                                                                 else
                                                                     if topM3 == SSIR_MOV
-                                                                        ssixInsertPreTerm(preH, SSIR_MOV, ddM3, ssirA[iM3], 0, 0, 0, 0, ssirRVType[ddM3])
+                                                                        ssixInsertPreTerm(preH, SSIR_MOV, ddM3, ssirA[iM3], 0, 0, 0, 0, ssirType[iM3])
                                                                     else
                                                                         if topM3 == SSIR_BIN
                                                                             ssixInsertPreTerm(preH, SSIR_BIN, ddM3, ssirA[iM3], ssirB[iM3], 0, 0, ssirId[iM3], ssirType[iM3])
@@ -1389,8 +2161,8 @@ func ssixLOptOneLoop(fi: int) -> int
                             end
                         end
                     end
-                    bb4 = bb4 + 1
                 end
+                bb4 = bb4 + 1
             end
         end
     end
@@ -1426,30 +2198,101 @@ func ssixOptLICM(fi: int) -> int
     return any
 end
 
+# размер элемента для ALOAD/ASTORE. Согласовано с cgArrayElemStride (64-бит):
+# bool/int/string/ptr — 8 (слот элемента — слово). ASTORE пишет 8 байт, так
+# что stride 4 для bool рвал бы соседний элемент; float держим 8 — IR
+# выделяет локальные массивы тем же шагом (ssirArrElemSize).
 func ssixArrElemSize(elemTC: int) -> int
-    if elemTC == SSIR_T_BOOL
-        return 4
-    end
     return 8
 end
 
+func ssixEmitLateStringPool()
+    # Поздние строки: пул уже лежит в .rdata (stringOffsets выстроен
+    # buildLinuxImportData), но некоторые билтины добавляют свои строки уже
+    # ПОСЛЕ (http_json pretty-print) — codegen.cpp:8778..8790.
+    if cgStrPoolN > cgStringOffsetsN
+        var poolStart: int = cgStringRVA - cgRdataRVA
+        var si: int = cgStringOffsetsN
+        while si < cgStrPoolN
+            if cgStringOffsetsN < 4096
+                cgStringOffsets[cgStringOffsetsN] = cgRDataLen - poolStart
+                cgStringOffsetsN = cgStringOffsetsN + 1
+            end
+            var p: int = 0
+            var n: int = 0
+            if cgStrPoolId[si] < 0
+                p = cgStrPoolRaw[si]
+                n = cgLitLen(p)
+            else
+                p = cgStrPtr(cgStrPoolId[si])
+                n = cgStrLen(cgStrPoolId[si])
+            end
+            var k: int = 0
+            while k < n
+                cgRDataPush(peek8(p + k))
+                k = k + 1
+            end
+            cgRDataPush(0)
+            si = si + 1
+        end
+        while cgRDataLen % 16 != 0
+            cgRDataPush(0)
+        end
+    end
+end
+
 func ssixEmit() -> int
-    cgFreshState()
-    cgComputeSectionRVAs()
+    eprintln("TRACE-SSIX-ENTER")
     var fi: int = 0
     while fi < ssirFnN
         if ssirFnEmit[fi] == 1
+            eprintln("EMIT-START")
             if ssixEmitFn(fi) != 0
+                eprintln("TRACE-SSIX-FN-FAIL")
+                eprintln(ssirErrText())
                 return 1
             end
+            eprintln("EMIT-DONE")
         end
         fi = fi + 1
     end
+    eprintln("TRACE-SSIX-FNS-DONE")
     cgEmitLinuxEntryPoint()
     cgEmitStartupRelocator()
+    # блоков в конец .text (tls/js/httpdl/disasm), как в cgGenerateWide
+    if (cgTlsUsed != 0 || cgJsUsed != 0) && cgLibOutput == 0
+        cgEmitTlsBlob()
+    end
+    if cgHttpDlUsed != 0 && cgLibOutput == 0
+        cgEmitHttpDlBlob()
+    end
+    if cgZthrUsed != 0 && cgLibOutput == 0
+        cgEmitZthrBlob()
+    end
+    if cgJsUsed != 0 && cgLibOutput == 0
+        cgEmitJsBlob()
+    end
+    if cgDisasmUsed != 0 && cgLibOutput == 0
+        cgEmitDisasmBlob()
+    end
+    cgMixLayout()
+    cgFixupSectionRVAs()
+    # mix step 2: релокации объектов, ctor-таблица, $mixcrt0
+    cgMixResolve()
+    if cgMixErrIs() == 1
+        cgErrSet(cgMixErrStr())
+        return 1
+    end
     cgResolveFixups()
     cgApplyFixups(0)
-    cgFixupSectionRVAs()
+    # поздние строки
+    ssixEmitLateStringPool()
+    # Linux ELF: resolve() и поздний пул строк подвинули .rdata/.data
+    if cgMixHasAny != 0
+        cgFixupSectionRVAs()
+        cgMixRebaseELF()
+        cgMixApplyAbsPatches(CG_LOAD_BASE)
+    end
     cgBuildELF()
     return 0
 end
@@ -1598,7 +2441,7 @@ func ssixAvLatchPure(L: int) -> int
     var ip: int = ssirBHead[L]
     while ip != 0
         var op: int = ssirOp[ip]
-        if op == SSIR_ASTORE || op == SSIR_CALL || op == SSIR_BCALL || op == SSIR_RET
+        if op == SSIR_ASTORE || op == SSIR_CALL || op == SSIR_BCALL || op == SSIR_RET || op == SSIR_LOAD || op == SSIR_STORE || op == SSIR_ASM
             return 0
         end
         ip = ssirBNext[ip]
@@ -1649,7 +2492,7 @@ func ssixAvScanPattern(N: int, bound: int) -> int
         var op0: int = ssirOp[c0]
         if op0 == SSIR_ASTORE
             nSt = nSt + 1
-        else if op0 == SSIR_CALL || op0 == SSIR_BCALL || op0 == SSIR_RET
+        else if op0 == SSIR_CALL || op0 == SSIR_BCALL || op0 == SSIR_RET || op0 == SSIR_LOAD || op0 == SSIR_STORE || op0 == SSIR_ASM
             return 0
         end
         c0 = ssirBNext[c0]
@@ -1859,19 +2702,19 @@ func ssixEmitAvMap(fi: int) -> int
     if ca != 0
         emitMovReg(12, ca)
     else
-        ssixLoadHiFromBP(12, ssixValOff(ssixAvA))
+        ssixLoadHiFromBP(12, ssixValOrStoOff(ssixAvA))
     end
     var cb: int = ssixColG[ssixAvB]
     if cb != 0
         emitMovReg(6, cb)
     else
-        ssixLoadHiFromBP(6, ssixValOff(ssixAvB))
+        ssixLoadHiFromBP(6, ssixValOrStoOff(ssixAvB))
     end
     var cc: int = ssixColG[ssixAvC]
     if cc != 0
         emitMovReg(14, cc)
     else
-        ssixLoadHiFromBP(14, ssixValOff(ssixAvC))
+        ssixLoadHiFromBP(14, ssixValOrStoOff(ssixAvC))
     end
     var rA: int = 12
     var rB: int = 6
@@ -1965,68 +2808,237 @@ func ssixEmitAvMap(fi: int) -> int
     return 0
 end
 
+func ssixFnAsmScan(fi: int) -> int
+    var b: int = 0
+    while b < ssirFnBN[fi]
+        var bb: int = ssirFnB0[fi] + b
+        var ip: int = ssirBHead[bb]
+        while ip != 0
+            if ssirOp[ip] == SSIR_ASM
+                return 1
+            end
+            ip = ssirBNext[ip]
+        end
+        b = b + 1
+    end
+    return 0
+end
+
 func ssixEmitFn(fi: int) -> int
     if ssirFnExtern[fi] == 1
         return 0
     end
     var fid: int = ssirFnFid[fi]
     ssixCurFn = fi
-    ssixOptConstFold(fi)
-    ssixOptBranchFold(fi)
-    ssixOptGVN(fi)
-    ssixOptMemCSE(fi)
-    ssixOptDCE(fi)
-    ssixOptLICM(fi)
-    ssixOptDCE(fi)
-    ssixOptMemCSE(fi)
+    # storage-регион: один слот на СЫРОЙ регистр — все SSA-определения одной
+    # demoted/структурной переменной делят один слот (иначе &x указывал бы на
+    # разные адреса у разных определений). Слоты назначаются append-only по
+    # возрастанию первого id значения.
+    var cum: int = 0
+    var ri: int = 0
+    while ri < ssixStoRawN
+        ssixStoRawOff[ssixStoRawList[ri]] = 0
+        ri = ri + 1
+    end
+    ssixStoRawN = 0
+    var sv: int = ssirFnVal0[fi] + 1
+    var svEnd: int = ssirFnVal0[fi] + ssirFnValN[fi]
+    while sv <= svEnd
+        ssixStoOff[sv] = 0
+        sv = sv + 1
+    end
+    sv = ssirFnVal0[fi] + 1
+    while sv <= svEnd
+        if ssirVSto[sv] == 1
+            var rawS: int = ssirVStoRaw[sv]
+            var baseS: int = 0
+            if rawS > 0
+                baseS = ssixStoRawOff[rawS]
+            end
+            if baseS == 0
+                var sz: int = ssirVStoSize[sv]
+                if sz <= 0
+                    sz = 8
+                end
+                sz = ((sz + 7) / 8) * 8
+                cum = cum + sz
+                baseS = 0 - cum
+                if rawS > 0
+                    ssixStoRawOff[rawS] = baseS
+                    if ssixStoRawN < 8192
+                        ssixStoRawList[ssixStoRawN] = rawS
+                        ssixStoRawN = ssixStoRawN + 1
+                    end
+                end
+            end
+            ssixStoOff[sv] = baseS
+        end
+        sv = sv + 1
+    end
+    ssixStoTotal = cum
+    ssixHasAsm = ssixFnAsmScan(fi)
+    # ---- ВРЕМЕННЫЙ ДАМП IR (zioErrSetLit) ----
+    if cgStrIs(ssirFnName[fi], "zioErrSetLit") == 1
+        print("\n=== IR zioErrSetLit PRE-OPT ===\n")
+        ssirDumpFunc(fi)
+    end
+    if ssixHasAsm == 0
+        eprintln("OPT-SCCP")
+        ssixOptSCCP(fi)
+        eprintln("OPT-CONSTFOLD")
+        ssixOptConstFold(fi)
+        eprintln("OPT-BRANCHFOLD")
+        ssixOptBranchFold(fi)
+        eprintln("OPT-GVN")
+        ssixOptGVN(fi)
+        eprintln("OPT-MEMCSE")
+        ssixOptMemCSE(fi)
+        eprintln("OPT-DCE")
+        ssixOptDCE(fi)
+        eprintln("OPT-LICM")
+        ssixOptLICM(fi)
+        eprintln("OPT-DCE2")
+        ssixOptDCE(fi)
+        eprintln("OPT-MEMCSE2")
+        ssixOptMemCSE(fi)
+        # -j<n> (gJobs): дополнительные итерации консервативной пачки
+        # DCE+MemCSE — оптимизации идемпотентны до фиксированной точки,
+        # поэтому при gJobs=1 (дефолт) результат бинарно тот же, что и без -j
+        var ocJ: int = 1
+        while ocJ < gJobs
+            ssixOptDCE(fi)
+            ssixOptMemCSE(fi)
+            ocJ = ocJ + 1
+        end
+    end
+    eprintln("OPT-COL")
     ssixColPass(fi)
+    eprintln("OPT-COLDONE")
+    # ---- ВРЕМЕННЫЙ ДАМП IR (zioErrSetLit) ----
+    if cgStrIs(ssirFnName[fi], "zioErrSetLit") == 1
+        print("\n=== IR zioErrSetLit POST-OPT ===\n")
+        ssirDumpFunc(fi)
+    end
+    if ssixHasAsm == 1 && ssixStoTotal != 0
+        cgErrSet("SSA backend: asm function cannot have storage slots")
+        return 1
+    end
     ssixAvMapDetect(fi)
     var frameSize: int = ssixFrameSize()
+    var structRet: int = 0
+    if ssirFnRet[fi] == SSIR_T_STRUCT
+        structRet = 1
+    end
     cgFuncOffsetPut(cgFuncSym(fid), cgCodeLen)
     cgSetupFunc(fid)
     cgRegsUsed = 0
     cgXmmUsed = 0
     iaParkReset()
     cgFuncEndLabel = newLabel()
-    emit8(0x55)
+    emit8(0x55)                  # push rbp
+    if structRet == 1
+        ssixPushReg(15)          # push r15 (sret)
+    end
     emit8(0x48)
     emit8(0x89)
-    emit8(0xE5)
-    if frameSize > 0
-        if frameSize <= 127
-            emit8(0x48)
-            emit8(0x83)
-            emit8(0xEC)
-            emit8(frameSize)
+    emit8(0xE5)                  # mov rbp,rsp
+    ssixSubRsp(frameSize)
+    cgRegsUsed = 0
+    cgXmmUsed = 0
+    if ssixStoTotal > 0
+        # сохраняем входящие rdi (param 0) и rcx (param 3): rep stosq их затирает
+        emitMovReg(10, 7)        # r10 = rdi
+        emitMovReg(11, 1)        # r11 = rcx
+        emitMovReg(7, 5)         # rdi = rbp
+        if ssixStoTotal <= 127
+            emitSubImm8(7, ssixStoTotal)
         else
             emit8(0x48)
             emit8(0x81)
-            emit8(0xEC)
-            emit32(frameSize)
+            emit8(0xEF)
+            emit32(ssixStoTotal)
         end
+        emitMovRegImm(1, ssixStoTotal / 8)   # rcx = qword count
+        emit8(0x31)
+        emit8(0xC0)              # xor eax,eax
+        emit8(0xF3)
+        emit8(0x48)
+        emit8(0xAB)              # rep stosq
+        emitMovReg(7, 10)        # restore rdi
+        emitMovReg(1, 11)        # restore rcx
+        cgRegsUsed = 0
+        cgXmmUsed = 0
     end
-    var n: int = ssirFnNParam[fi]
-    var k: int = 0
-    while k < n
-        var ip: int = ssirBHead[ssirFnEntry[fi]]
-        while ip != 0
-            if ssirOp[ip] == SSIR_PARAM && ssirId[ip] == k
-                var val: int = ssirDst[ip]
-                var off: int = ssixValOff(val)
-                if ssirFnParamType[fi * 64 + k] == SSIR_T_FLOAT
-                    emitFloatStoreToBP(k, off)
-                else
+    var stackArgs: int = 16
+    if structRet == 1
+        stackArgs = 24
+    end
+    var ip: int = ssirBHead[ssirFnEntry[fi]]
+    while ip != 0
+        if ssirOp[ip] == SSIR_PARAM
+            var k: int = ssirId[ip]
+            var val: int = ssirDst[ip]
+            var pt: int = ssirFnParamType[fi * 64 + k]
+            var isSto: int = 0
+            if val >= 1 && ssirVSto[val] == 1
+                isSto = 1
+            end
+            if pt == SSIR_T_STRUCT && isSto == 1
+                # структурный параметр: [gp] — указатель на структуру.
+                # Scratch — r10/r11 (не входящие param-регистры и не пул).
+                var szp: int = ssirVStoSize[val]
+                if szp <= 0
+                    szp = 8
+                end
+                if k < 6
                     var pg: int = ssixGpParamReg(k)
+                    ssixCopyMemReg(5, ssixStoOff[val], pg, 0, szp, 10)
+                else
+                    ssixLoadGpBP(11, stackArgs + 8 * (k - 6))
+                    ssixCopyMemReg(5, ssixStoOff[val], 11, 0, szp, 10)
+                end
+            else if pt == SSIR_T_FLOAT
+                var doff: int = ssixValOff(val)
+                if isSto == 1
+                    doff = ssixStoOff[val]
+                end
+                if k < 6
+                    emitFloatStoreToBP(k, doff)
+                else
+                    emitFloatLoadFromBP(7, stackArgs + 8 * (k - 6))
+                    emitFloatStoreToBP(7, doff)
+                end
+            else
+                var srcReg: int = 0
+                if k < 6
+                    srcReg = ssixGpParamReg(k)
+                else
+                    srcReg = 10
+                    ssixLoadGpBP(srcReg, stackArgs + 8 * (k - 6))
+                end
+                if isSto == 1
+                    ssixStoreGpBP(srcReg, ssixStoOff[val])
+                else
+                    # не пишем напрямую в цвет: цвет param-а мог совпасть с
+                    # ещё не прочитанным входящим param-регистром
+                    ssixStoreGpBP(srcReg, ssixValOff(val))
                     if ssixColG[val] != 0
-                        emitMovReg(ssixColG[val], pg)
-                    else
-                        emitStoreRegToBP64(pg, off)
+                        ssixColG[val] = 0
                     end
                 end
             end
-            ip = ssirBNext[ip]
         end
-        k = k + 1
+        ip = ssirBNext[ip]
+    end
+    # Снимок раскраски: состояние цветов на входе в первый блок (пролог уже
+    # разложил параметры в слоты и снял их цвета). Каждый блок эмитится из
+    # этого абстрактного состояния: порядок обхода DOM-дерева не совпадает с
+    # порядком исполнения, поэтому спиллы/вызовы в «более позднем» блоке не
+    # должны менять картину для блоков, исполняющихся раньше.
+    var sk: int = 0
+    while sk < ssixColValN
+        ssixColGPass[ssixColVal[sk]] = ssixColG[ssixColVal[sk]]
+        sk = sk + 1
     end
     var bl: int = 0
     while bl < ssirFnBN[fi]
@@ -2041,27 +3053,28 @@ func ssixEmitFn(fi: int) -> int
         return 1
     end
     emitLabel(cgFuncEndLabel)
-    if frameSize > 0
-        if frameSize <= 127
-            emit8(0x48)
-            emit8(0x83)
-            emit8(0xC4)
-            emit8(frameSize)
-        else
-            emit8(0x48)
-            emit8(0x81)
-            emit8(0xC4)
-            emit32(frameSize)
-        end
+    ssixAddRsp(frameSize)
+    if structRet == 1
+        ssixPopReg(15)           # pop r15
     end
     emit8(0x5D)
     emit8(0xC3)
     ssixCurFn = -1
+    ssixStoTotal = 0
     return 0
 end
 
 func ssixEmitBlock(b: int) -> int
+    eprintln("BLK")
     emitLabel(ssixLbl[b])
+    # восстановление раскраски: блок стартует из снимка ColPass, а не из
+    # состояния, оставленного предыдущим по порядку обхода блоком
+    var cr: int = 0
+    while cr < ssixColValN
+        var cv: int = ssixColVal[cr]
+        ssixColG[cv] = ssixColGPass[cv]
+        cr = cr + 1
+    end
     if ssixAvSet == 1
         if b == ssixAvBody
             return ssixEmitAvMap(ssixCurFn)
@@ -2077,6 +3090,7 @@ func ssixEmitBlock(b: int) -> int
         else
             if ssixDead[i] == 0
                 if ssixEmitInst(b, i) != 0
+                    eprintln("TRACE-EMITINST-FAIL")
                     return 1
                 end
             end
@@ -2084,6 +3098,28 @@ func ssixEmitBlock(b: int) -> int
             cgXmmUsed = 0
             i = ssirBNext[i]
         end
+    end
+    # Живые на выходе значения дописываем в их цветовые регистры: спиллы и
+    # вызовы обнуляли цвет в порядке обхода, а преемник после восстановления
+    # снимка читает именно регистр. Слот-значения трогать не нужно — запись
+    # в слот выполняется при исполнении определения (доминирование гарантирует
+    # порядок), в отличие от регистра, содержимое которого зависит от порядка
+    # эмитирования.
+    var fx: int = 0
+    while fx < ssixColValN
+        var fv: int = ssixColVal[fx]
+        if ssixPhiDst[fv] == 0 && ssixColLast[fv] > ssixBlkEnd[b] && ssixColDef[fv] <= ssixBlkEnd[b]
+            var freg: int = ssixColGPass[fv]
+            if freg != 0 && ssixColG[fv] != freg
+                if ssixColG[fv] == 0
+                    emitLoadRegFromBP64(freg, ssixValOff(fv))
+                else
+                    emitMovReg(freg, ssixColG[fv])
+                end
+                ssixColG[fv] = freg
+            end
+        end
+        fx = fx + 1
     end
     if last != 0
         var top: int = ssirOp[last]
@@ -2115,11 +3151,31 @@ func ssixEmitBlock(b: int) -> int
                 freeReg(rc)
             end
         else if top == SSIR_RET
-            if ssirFnRet[ssixCurFn] != SSIR_T_VOID
+            var rtRet: int = ssirFnRet[ssixCurFn]
+            if rtRet == SSIR_T_STRUCT
+                var vS: int = ssirA[last]
+                var trS: int = ssixAllocTmp()
+                if trS < 0
+                    return 1
+                end
+                var rSrcS: int = ssixGpGet(vS)
+                if rSrcS < 0
+                    freeReg(trS)
+                    return 1
+                end
+                # [rbp] — сохранённый в прологе sret-указатель (r15)
+                ssixLoadGpBP(15, 0)
+                var szS: int = ssixStructRetSize(ssixCurFn)
+                ssixCopyMemReg(15, 0, rSrcS, 0, szS, trS)
+                if ssixColG[vS] == 0
+                    freeReg(rSrcS)
+                end
+                freeReg(trS)
+            else if rtRet != SSIR_T_VOID
                 var v: int = ssirA[last]
-                if ssirFnRet[ssixCurFn] == SSIR_T_FLOAT
+                if rtRet == SSIR_T_FLOAT
                     var xf: int = allocXmmReg()
-                    emitFloatLoadFromBP(xf, ssixValOff(v))
+                    emitFloatLoadFromBP(xf, ssixValOrStoOff(v))
                     if xf != 0
                         emitMovssXmm(0, xf)
                     end
@@ -2141,8 +3197,13 @@ func ssixEmitBlock(b: int) -> int
     cgXmmUsed = 0
     var c: int = ssirBChildHead[b]
     while c >= 0
-        if ssixEmitBlock(c) != 0
-            return 1
+        # SCCP мог исключить блок из исполнимых (ssirBReach=0): такие блоки
+        # и их поддеревья доминирования в обход не входят (живой блок не может
+        # иметь мёртвого idom — доминатор достижимого блока тоже достижим)
+        if ssirBReach[c] == 1
+            if ssixEmitBlock(c) != 0
+                return 1
+            end
         end
         c = ssirBChildNext[c]
     end
@@ -2165,10 +3226,16 @@ func ssixEmitPhiMoves(b: int, s: int) -> int
         if found == 1
             var rm: int = ssixGpGet(inv)
             var pd: int = ssirPhiDst[p]
-            if ssixColG[pd] != 0
-                if rm != ssixColG[pd]
-                    emitMovReg(ssixColG[pd], rm)
+            if pd >= 1 && ssirVSto[pd] == 1
+                ssixStoreGpBP(rm, ssixStoOff[pd])
+            else if ssixColGPass[pd] != 0
+                # цель phi-перемещения — снимок: преемник восстановит именно
+                # его (текущий цвет мог быть обнулён спиллом вызова в этом же
+                # блоке — тогда запись пошла бы в слот, а читал бы регистр)
+                if rm != ssixColGPass[pd]
+                    emitMovReg(ssixColGPass[pd], rm)
                 end
+                ssixColG[pd] = ssixColGPass[pd]
             else
                 emitStoreRegToBP64(rm, ssixValOff(pd))
             end
@@ -2220,7 +3287,7 @@ func ssixEmitInst(b: int, i: int) -> int
             x = 0
         end
         emitMovssXmmImmBits(x, bits)
-        emitFloatStoreToBP(x, ssixValOff(d))
+        emitFloatStoreToBP(x, ssixValOrStoOff(d))
         freeXmmReg(x)
         return 0
     end
@@ -2240,6 +3307,41 @@ func ssixEmitInst(b: int, i: int) -> int
     if op == SSIR_MOV
         var d: int = ssirDst[i]
         var a: int = ssirA[i]
+        if ssirVSto[d] == 1 && ssirType[i] == SSIR_T_STRUCT
+            # структурное присваивание: источник — указатель, копируем
+            # байты слота (8/4/2/1) из [src+off] в storage-слот назначения
+            var rSC: int = ssixGpGet(a)
+            var dstSC: int = ssixStoOff[d]
+            var szSC: int = ssirVStoSize[d]
+            if szSC <= 0
+                szSC = 8
+            end
+            var tmpSC: int = ssixAllocTmp()
+            if tmpSC < 0
+                return 1
+            end
+            var offSC: int = 0
+            while offSC < szSC
+                var wSC: int = szSC - offSC
+                if wSC > 8
+                    wSC = 8
+                end
+                if wSC == 3
+                    wSC = 2
+                end
+                if wSC == 5 || wSC == 6 || wSC == 7
+                    wSC = 4
+                end
+                ssixMemOp(0, wSC, tmpSC, rSC, offSC)
+                ssixMemOp(1, wSC, tmpSC, 5, dstSC + offSC)
+                offSC = offSC + wSC
+            end
+            freeReg(tmpSC)
+            if ssixColG[a] == 0
+                freeReg(rSC)
+            end
+            return 0
+        end
         var r: int = ssixGpGet(a)
         ssixGpPut(d, r, ssixColG[a] == 0)
         return 0
@@ -2327,6 +3429,198 @@ func ssixEmitInst(b: int, i: int) -> int
         end
         return 0
     end
+    if op == SSIR_LADDR
+        var dL: int = ssirDst[i]
+        var aL: int = ssirA[i]
+        var offL: int = ssixValOrStoOff(aL)
+        var rL: int = ssixAllocTmp()
+        if rL < 0
+            return 1
+        end
+        ssixLeaBP(rL, offL)
+        ssixGpPut(dL, rL, 1)
+        return 0
+    end
+    if op == SSIR_GADDR
+        var dG: int = ssirDst[i]
+        var nmG: int = ssirA[i]
+        var offG: int = 0 - 1
+        var giG: int = cgGoFind(nmG)
+        if giG >= 0
+            offG = cgGoOff[giG]
+        else
+            var viG: int = cgVarFind(nmG)
+            if viG >= 0
+                offG = cgViOff[viG]
+            end
+        end
+        if offG < 0
+            cgErrSet("SSA backend: unknown global in GADDR")
+            return 1
+        end
+        var rG: int = ssixAllocTmp()
+        if rG < 0
+            return 1
+        end
+        emitGlobalLeaReg(rG, offG)
+        ssixGpPut(dG, rG, 1)
+        return 0
+    end
+    if op == SSIR_FREF
+        # Адрес пользовательской функции как значение: lea r64,[rip+rel32]
+        # + позиционный фиксап — та же rel32-математика, что у call
+        var dFr: int = ssirDst[i]
+        var cfiFr: int = ssirId[i]
+        if dFr != 0
+            var rFr: int = ssixAllocTmp()
+            if rFr < 0
+                return 1
+            end
+            emit8(0x48)
+            emit8(0x8D)
+            emit8(0x05 | (rFr << 3))
+            cgPushCallFix(cgCodeLen, ssirFnSym[cfiFr])
+            emit32(0)
+            ssixGpPut(dFr, rFr, 1)
+        end
+        return 0
+    end
+    if op == SSIR_LOAD
+        var dLd: int = ssirDst[i]
+        var aLd: int = ssirA[i]
+        var immLd: int = ssirB[i]
+        var tcLd: int = ssirType[i]
+        var wLd: int = 8
+        if tcLd == SSIR_T_FLOAT || tcLd == SSIR_T_BOOL
+            wLd = 4
+        end
+        var rResLd: int = ssixAllocTmp()
+        if rResLd < 0
+            return 1
+        end
+        var rBaseLd: int = 0
+        var baseIsTmpLd: int = 0
+        if ssixColG[aLd] != 0
+            rBaseLd = ssixColG[aLd]
+        else
+            rBaseLd = ssixAllocTmp()
+            if rBaseLd < 0
+                freeReg(rResLd)
+                return 1
+            end
+            ssixLoadValInto(aLd, rBaseLd)
+            baseIsTmpLd = 1
+        end
+        ssixMemOp(0, wLd, rResLd, rBaseLd, immLd)
+        if baseIsTmpLd == 1
+            freeReg(rBaseLd)
+        end
+        ssixGpPut(dLd, rResLd, 1)
+        return 0
+    end
+    if op == SSIR_STORE
+        var aSt: int = ssirA[i]
+        var immSt: int = ssirB[i]
+        var cSt: int = ssirC[i]
+        var tcSt: int = ssirType[i]
+        var wSt: int = 8
+        if tcSt == SSIR_T_FLOAT || tcSt == SSIR_T_BOOL
+            wSt = 4
+        end
+        var rBaseSt: int = 0
+        var baseTmpSt: int = 0
+        if ssixColG[aSt] != 0
+            rBaseSt = ssixColG[aSt]
+        else
+            rBaseSt = ssixAllocTmp()
+            if rBaseSt < 0
+                return 1
+            end
+            ssixLoadValInto(aSt, rBaseSt)
+            baseTmpSt = 1
+        end
+        var rValSt: int = 0
+        var valTmpSt: int = 0
+        if ssixColG[cSt] != 0
+            rValSt = ssixColG[cSt]
+        else
+            rValSt = ssixAllocTmp()
+            if rValSt < 0
+                if baseTmpSt == 1
+                    freeReg(rBaseSt)
+                end
+                return 1
+            end
+            ssixLoadValInto(cSt, rValSt)
+            valTmpSt = 1
+        end
+        if tcSt == SSIR_T_STRUCT
+            # структурное сохранение через указатель: размер в id,
+            # копия байтов [src+off] -> [dst+imm+off] кусками 8/4/2/1
+            var szS: int = ssirId[i]
+            if szS <= 0
+                szS = 8
+            end
+            var tmpS: int = ssixAllocTmp()
+            if tmpS < 0
+                if valTmpSt == 1
+                    freeReg(rValSt)
+                end
+                if baseTmpSt == 1
+                    freeReg(rBaseSt)
+                end
+                return 1
+            end
+            var offS: int = 0
+            while offS < szS
+                var wS: int = szS - offS
+                if wS > 8
+                    wS = 8
+                end
+                if wS == 3
+                    wS = 2
+                end
+                if wS == 5 || wS == 6 || wS == 7
+                    wS = 4
+                end
+                ssixMemOp(0, wS, tmpS, rValSt, offS)
+                ssixMemOp(1, wS, tmpS, rBaseSt, immSt + offS)
+                offS = offS + wS
+            end
+            freeReg(tmpS)
+            if valTmpSt == 1
+                freeReg(rValSt)
+            end
+            if baseTmpSt == 1
+                freeReg(rBaseSt)
+            end
+            return 0
+        end
+        ssixMemOp(1, wSt, rValSt, rBaseSt, immSt)
+        if valTmpSt == 1
+            freeReg(rValSt)
+        end
+        if baseTmpSt == 1
+            freeReg(rBaseSt)
+        end
+        return 0
+    end
+    if op == SSIR_ASM
+        var asmNode: int = ssirId[i]
+        var asmWs: int = cgF(asmNode, 0)
+        if asmWs == 0
+            asmWs = cgWordSize
+        end
+        var asmStart: int = cgF(asmNode, 1)
+        var asmLen: int = cgF(asmNode, 2)
+        var asmI: int = 0
+        while asmI + 4 <= asmLen
+            var asmB: int = asmStart + asmI
+            cgEmitAsmInstr(cgSide(asmB), cgSide(asmB + 1), cgSide(asmB + 2), cgSide(asmB + 3), asmWs)
+            asmI = asmI + 4
+        end
+        return 0
+    end
     if op == SSIR_BIN
         var d: int = ssirDst[i]
         var a: int = ssirA[i]
@@ -2342,11 +3636,11 @@ func ssixEmitInst(b: int, i: int) -> int
             if x2 < 0
                 x2 = 0
             end
-            emitFloatLoadFromBP(x1, ssixValOff(a))
-            emitFloatLoadFromBP(x2, ssixValOff(bb))
+            emitFloatLoadFromBP(x1, ssixValOrStoOff(a))
+            emitFloatLoadFromBP(x2, ssixValOrStoOff(bb))
             if code == SSIR_FADD
                 emitAddss(x1, x2)
-                emitFloatStoreToBP(x1, ssixValOff(d))
+                emitFloatStoreToBP(x1, ssixValOrStoOff(d))
                 freeXmmReg(x2)
             else
                 if code == SSIR_FSUB
@@ -2363,7 +3657,7 @@ func ssixEmitInst(b: int, i: int) -> int
                         end
                     end
                 end
-                emitFloatStoreToBP(x1, ssixValOff(d))
+                emitFloatStoreToBP(x1, ssixValOrStoOff(d))
                 freeXmmReg(x2)
             end
             freeXmmReg(x1)
@@ -2539,10 +3833,10 @@ func ssixEmitInst(b: int, i: int) -> int
                         if xf2 < 0
                             xf2 = 0
                         end
-                        emitFloatLoadFromBP(xf, ssixValOff(a))
+                        emitFloatLoadFromBP(xf, ssixValOrStoOff(a))
                         emitMovssXmmImmBits(xf2, 0)
                         emitSubss(xf, xf2)
-                        emitFloatStoreToBP(xf, ssixValOff(d))
+                        emitFloatStoreToBP(xf, ssixValOrStoOff(d))
                         freeXmmReg(xf2)
                         freeXmmReg(xf)
                     else
@@ -2553,7 +3847,7 @@ func ssixEmitInst(b: int, i: int) -> int
                                 xf = 0
                             end
                             emitCvtsi2ss(xf, r3)
-                            emitFloatStoreToBP(xf, ssixValOff(d))
+                            emitFloatStoreToBP(xf, ssixValOrStoOff(d))
                             freeXmmReg(xf)
                             if ssixColG[a] == 0
                                 freeReg(r3)
@@ -2565,7 +3859,7 @@ func ssixEmitInst(b: int, i: int) -> int
                                     xf = 0
                                 end
                                 var r4: int = ssixAllocTmp()
-                                emitFloatLoadFromBP(xf, ssixValOff(a))
+                                emitFloatLoadFromBP(xf, ssixValOrStoOff(a))
                                 emitCvttss2si(r4, xf)
                                 ssixGpPut(d, r4, 1)
                                 freeXmmReg(xf)
@@ -2585,9 +3879,32 @@ func ssixEmitInst(b: int, i: int) -> int
         var a: int = ssirA[i]
         var bb: int = ssirB[i]
         var code: int = ssirId[i]
-        var tc: int = ssirType[i]
-        var rr: int = allocReg()
-        if ssirIsFloat(tc) == 1
+        # float-сравнение определяем по ТИПАМ ОПЕРАНТОВ: результат CMP
+        # всегда типизирован bool, а диапазон кодов FEQ..FGE сломается,
+        # если кто-то переставит опкоды.
+        var cmpF: int = 0
+        if ssirIsFloat(ssirRVType[a]) == 1 || ssirIsFloat(ssirRVType[bb]) == 1
+            cmpF = 1
+        end
+        # общий маппинг условий — явный, без диапазонов
+        var cc: int = -1
+        if code == SSIR_EQ || code == SSIR_FEQ
+            cc = 0x84
+        else if code == SSIR_NE || code == SSIR_FNE
+            cc = 0x85
+        else if code == SSIR_LT || code == SSIR_FLT
+            cc = 0x8C
+        else if code == SSIR_LE || code == SSIR_FLE
+            cc = 0x8E
+        else if code == SSIR_GT || code == SSIR_FGT
+            cc = 0x8F
+        else if code == SSIR_GE || code == SSIR_FGE
+            cc = 0x8D
+        else
+            ssirErrLit("SSA IR: bad cmp op")
+            return 1
+        end
+        if cmpF == 1
             var x1: int = allocXmmReg()
             if x1 < 0
                 x1 = 0
@@ -2596,72 +3913,43 @@ func ssixEmitInst(b: int, i: int) -> int
             if x2 < 0
                 x2 = 0
             end
-            emitFloatLoadFromBP(x1, ssixValOff(a))
-            emitFloatLoadFromBP(x2, ssixValOff(bb))
+            emitFloatLoadFromBP(x1, ssixValOrStoOff(a))
+            emitFloatLoadFromBP(x2, ssixValOrStoOff(bb))
             emitUcomiss(x1, x2)
             var lblT: int = newLabel()
             var lblF: int = newLabel()
-            var rres: int = allocReg()
-            if code == SSIR_EQ
-                emitJccRaw(0x84, lblT)
-            else
-                if code == SSIR_NE
-                    emitJccRaw(0x85, lblT)
-                else
-                    if code == SSIR_LT
-                        emitJccRaw(0x8C, lblT)
-                    else
-                        if code == SSIR_LE
-                            emitJccRaw(0x8E, lblT)
-                        else
-                            if code == SSIR_GT
-                                emitJccRaw(0x8F, lblT)
-                            else
-                                if code == SSIR_GE
-                                    emitJccRaw(0x8D, lblT)
-                                else
-                                    if code == SSIR_FEQ
-                                        emitJccRaw(0x84, lblT)
-                                    else
-                                        if code == SSIR_FNE
-                                            emitJccRaw(0x85, lblT)
-                                        else
-                                            if code == SSIR_FLT
-                                                emitJccRaw(0x8C, lblT)
-                                            else
-                                                if code == SSIR_FLE
-                                                    emitJccRaw(0x8E, lblT)
-                                                else
-                                                    if code == SSIR_FGT
-                                                        emitJccRaw(0x8F, lblT)
-                                                    else
-                                                        if code == SSIR_FGE
-                                                            emitJccRaw(0x8D, lblT)
-                                                        else
-                                                            ssirErrLit("SSA IR: bad float cmp op")
-                                                            return 1
-                                                        end
-                                                    end
-                                                end
-                                            end
-                                        end
-                                    end
-                                end
-                            end
-                        end
-                    end
-                end
+            # временный регистр обязан уважать раскраску: allocReg() берёт
+            # первый свободный по cgRegsUsed и затирал цветной регистр
+            # живого значения (zGrow: rbx с q получал 1 от CMP).
+            var rres: int = ssixAllocTmp()
+            if rres < 0
+                return 1
             end
             emitMovRegImm(rres, 0)
+            # NaN (unordered): ucomiss ставит ZF=PF=CF=1, SF=OF=0.
+            # JE/JBE/JGE срабатывают на unordered -> ложный true,
+            # NE -> ложный false. jp (PF=1) отводит поток ДО основного jcc:
+            # eq/le/ge -> остаётся false, ne -> true. JL/JA на unordered
+            # не срабатывают (SF=OF, CF=1) — защита не нужна.
+            if code == SSIR_NE || code == SSIR_FNE
+                emitJccRaw(0x8A, lblT)
+            end
+            if code == SSIR_EQ || code == SSIR_FEQ || code == SSIR_LE || code == SSIR_FLE || code == SSIR_GE || code == SSIR_FGE
+                emitJccRaw(0x8A, lblF)
+            end
+            emitJccRaw(cc, lblT)
             emitJmp(lblF)
             emitLabel(lblT)
             emitMovRegImm(rres, 1)
             emitLabel(lblF)
-            emitStoreRegToBP64(rres, ssixValOff(d))
+            ssixGpPut(d, rres, 1)
             freeXmmReg(x1)
             freeXmmReg(x2)
-            freeReg(rres)
         else
+            var rres2: int = ssixAllocTmp()
+            if rres2 < 0
+                return 1
+            end
             var rA: int = ssixGpGet(a)
             var rB: int = ssixGpGet(bb)
             emit8(0x48)
@@ -2669,33 +3957,7 @@ func ssixEmitInst(b: int, i: int) -> int
             emit8(0xC0 | ((rB & 7) << 3) | (rA & 7))
             var lblT2: int = newLabel()
             var lblF2: int = newLabel()
-            var rres2: int = allocReg()
-            if code == SSIR_EQ
-                emitJccRaw(0x84, lblT2)
-            else
-                if code == SSIR_NE
-                    emitJccRaw(0x85, lblT2)
-                else
-                    if code == SSIR_LT
-                        emitJccRaw(0x8C, lblT2)
-                    else
-                        if code == SSIR_LE
-                            emitJccRaw(0x8E, lblT2)
-                        else
-                            if code == SSIR_GT
-                                emitJccRaw(0x8F, lblT2)
-                            else
-                                if code == SSIR_GE
-                                    emitJccRaw(0x8D, lblT2)
-                                else
-                                    ssirErrLit("SSA IR: bad int cmp op")
-                                    return 1
-                                end
-                            end
-                        end
-                    end
-                end
-            end
+            emitJccRaw(cc, lblT2)
             emitMovRegImm(rres2, 0)
             emitJmp(lblF2)
             emitLabel(lblT2)
@@ -2709,11 +3971,19 @@ func ssixEmitInst(b: int, i: int) -> int
                 freeReg(rB)
             end
         end
-        freeReg(rr)
         return 0
     end
     if op == SSIR_ARG
-        ssixArgVal[ssirA[i]] = ssirB[i]
+        # значение аргумента фиксируем в его слоте и снимаем цвет: между
+        # ARG и CALL могут стоять другие определения (LADDR/CALL вложенного
+        # вызова), которым раскраска legally отдаёт тот же регистр — к моменту
+        # CALL цвет уже был бы затёрт, а спилл на CALL сложил бы мусор.
+        var vArg: int = ssirB[i]
+        if vArg >= 1 && ssirVSto[vArg] == 0 && ssixColG[vArg] != 0
+            emitStoreRegToBP64(ssixColG[vArg], ssixValOff(vArg))
+            ssixColG[vArg] = 0
+        end
+        ssixArgVal[ssirA[i]] = vArg
         return 0
     end
     if op == SSIR_BCALL
@@ -2732,25 +4002,572 @@ func ssixEmitInst(b: int, i: int) -> int
             return 0
         end
         if bc == SSIR_B_ALLOC
-            # mmap(NULL, len, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0)
+            # bump-heap alloc — та же последовательность, что и в
+            # cgEmitCallBody (cgEmitHeapAllocSeq): rcx = длина, результат в
+            # rax. len: imm > 0 — статический размер массива; imm == 0 —
+            # builtin alloc(len), длина в аргументе 0. mmap бы разошёлся с
+            # free (cgEmitHeapFreeSeq работает с bump-heap-списком).
             var dst: int = ssirDst[i]
             var len: int = ssirImm[i]
-            emitMovRegImm(7, 0)          # rdi = 0
-            emitMovRegImm(6, len)        # rsi = len
-            emitMovRegImm(2, 3)          # rdx = 3 (PROT_RW)
-            emit8(0x41)
-            emit8(0xBA)
-            emit32(0x22)                 # r10d = 0x22 (MAP_PRIVATE|MAP_ANON)
-            emit8(0x41)
-            emit8(0xB8)
-            emit32(0xFFFFFFFF)           # r8d = -1
-            emit8(0x41)
+            if len == 0
+                ssixLoadValInto(ssixArgVal[0], 1)
+            else
+                emitMovRegImm(1, len)        # rcx = len
+            end
+            cgRegsUsed = 0
+            cgXmmUsed = 0
+            cgEmitHeapAllocSeq()
+            cgRegsUsed = 0
+            cgXmmUsed = 0
+            if dst != 0
+                ssixGpPut(dst, 0, 1)
+            end
+            return 0
+        end
+        if bc == SSIR_B_PEEK
+            # peek*(addr): загрузка фиксированной ширины, беззнаковое
+            # расширение для 1/2 байт (как cgEmitPeek)
+            var dstP: int = ssirDst[i]
+            var wP: int = ssirImm[i]
+            var rAP: int = ssixGpGet(ssixArgVal[0])
+            var rRP: int = ssixAllocTmp()
+            if rRP < 0
+                if ssixColG[ssixArgVal[0]] == 0
+                    freeReg(rAP)
+                end
+                return 1
+            end
+            ssixMemOp(0, wP, rRP, rAP, 0)
+            if wP == 1 || wP == 2
+                # movzx r64, r8/r16 (REX.W + 0F B6/B7)
+                var rexP: int = 0x48
+                if rRP >= 8
+                    rexP = rexP | 0x05
+                end
+                emit8(rexP)
+                emit8(0x0F)
+                if wP == 1
+                    emit8(0xB6)
+                else
+                    emit8(0xB7)
+                end
+                emit8(0xC0 | ((rRP & 7) << 3) | (rRP & 7))
+            end
+            if ssixColG[ssixArgVal[0]] == 0
+                freeReg(rAP)
+            end
+            ssixGpPut(dstP, rRP, 1)
+            return 0
+        end
+        if bc == SSIR_B_POKE
+            # poke*(addr, value): запись фиксированной ширины
+            var wK: int = ssirImm[i]
+            var rAK: int = ssixGpGet(ssixArgVal[0])
+            var rVK: int = ssixGpGet(ssixArgVal[1])
+            ssixMemOp(1, wK, rVK, rAK, 0)
+            if ssixColG[ssixArgVal[0]] == 0
+                freeReg(rAK)
+            end
+            if ssixColG[ssixArgVal[1]] == 0
+                freeReg(rVK)
+            end
+            return 0
+        end
+        if bc == SSIR_B_FREE
+            # free(ptr): блок уходит в heap-список (cgEmitHeapFreeSeq),
+            # результат — 0, как в CG
+            var rFr: int = ssixGpGet(ssixArgVal[0])
+            if rFr != 1
+                emitMovReg(1, rFr)
+            end
+            if ssixColG[ssixArgVal[0]] == 0
+                freeReg(rFr)
+            end
+            cgEmitHeapFreeSeq()
+            var dstF: int = ssirDst[i]
+            if dstF != 0
+                var rZ: int = ssixAllocTmp()
+                if rZ < 0
+                    return 1
+                end
+                emitMovRegImm(rZ, 0)
+                ssixGpPut(dstF, rZ, 1)
+            end
+            return 0
+        end
+        if bc == SSIR_B_HTTPDL
+            # http_download(url, file): url -> rsi, file -> rdx, op -> rdi,
+            # вызов общего blob httpdl; результат в rax
+            ssixLoadValInto(ssixArgVal[0], 10)
+            ssixLoadValInto(ssixArgVal[1], 11)
+            emitMovReg(6, 10)
+            emitMovReg(2, 11)
+            emitMovRegImm(7, ssirImm[i])
+            emit8(0xE8)
+            cgFixPush(cgCodeLen, cgHttpDlEntryLabel)
+            emit32(0)
+            var dstH: int = ssirDst[i]
+            if dstH != 0
+                var rH: int = ssixAllocTmp()
+                if rH < 0
+                    return 1
+                end
+                emitMovReg(rH, 0)
+                ssixGpPut(dstH, rH, 1)
+            end
+            return 0
+        end
+        if bc == SSIR_B_ZTHR
+            # thread builtins: a1 -> rsi, a2 -> rdx (max argc = 2),
+            # op -> rdi, вызов blob zthr; результат в rax (см. cgTryZthrCall)
+            if cgZthrEntryLabel < 0
+                cgZthrEntryLabel = newLabel()
+            end
+            var zc: int = ssirB[i]
+            if zc >= 1
+                ssixLoadValInto(ssixArgVal[0], 10)
+                emitMovReg(6, 10)
+            end
+            if zc >= 2
+                ssixLoadValInto(ssixArgVal[1], 11)
+                emitMovReg(2, 11)
+            end
+            emitMovRegImm(7, ssirImm[i])
+            emit8(0xE8)
+            cgFixPush(cgCodeLen, cgZthrEntryLabel)
+            emit32(0)
+            var dstZ: int = ssirDst[i]
+            if dstZ != 0
+                var rZ: int = ssixAllocTmp()
+                if rZ < 0
+                    return 1
+                end
+                emitMovReg(rZ, 0)
+                ssixGpPut(dstZ, rZ, 1)
+            end
+            return 0
+        end
+        if bc == SSIR_B_MATH
+            # математические интринсики (порт cgEmitFloatMathCall): arg0/arg1
+            # в слотах, результат в слот dst; инлайн SSE/x87, без libc
+            var mid: int = ssirImm[i]
+            var dstM: int = ssirDst[i]
+            var xa: int = allocXmmReg()
+            if xa < 0
+                xa = 0
+            end
+            emitFloatLoadFromBP(xa, ssixValOrStoOff(ssixArgVal[0]))
+            if mid == 1
+                emitSqrtss(xa, xa)
+            else
+                if mid == 2
+                    # abs: маска 0x7FFFFFFF через gp-регистр
+                    var m2: int = ssixAllocTmp()
+                    if m2 < 0
+                        freeXmmReg(xa)
+                        return 1
+                    end
+                    emitMovRegImm(m2, 0x7FFFFFFF)
+                    var mm: int = allocXmmReg()
+                    if mm < 0
+                        mm = 0
+                    end
+                    emitMovdXmmFromGp(mm, m2)
+                    freeReg(m2)
+                    emitAndps(xa, mm)
+                    freeXmmReg(mm)
+                else
+                    if mid == 3
+                        emitRoundss(xa, xa, 1)
+                    else
+                        if mid == 4
+                            emitRoundss(xa, xa, 2)
+                        else
+                            if mid == 5
+                                emitRoundss(xa, xa, 3)
+                            else
+                                if mid == 6
+                                    var mn: int = allocXmmReg()
+                                    if mn < 0
+                                        mn = 0
+                                    end
+                                    emitMovssXmmImmF(mn, cgF32FromBits(0x80000000))
+                                    emitXorps(xa, mn)
+                                    freeXmmReg(mn)
+                                else
+                                    if mid == 7 || mid == 8 || mid == 9
+                                        # sin/cos/tan через x87 (точность)
+                                        emit8(0x48)
+                                        emit8(0x83)
+                                        emit8(0xEC)
+                                        emit8(0x10)
+                                        emitMovssXmmToMem(xa, 4, 0)
+                                        emit8(0xD9)
+                                        emit8(0x04)
+                                        emit8(0x24)
+                                        if mid == 7
+                                            emit8(0xD9)
+                                            emit8(0xFE)
+                                        else
+                                            if mid == 8
+                                                emit8(0xD9)
+                                                emit8(0xFF)
+                                            else
+                                                emit8(0xD9)
+                                                emit8(0xF2)
+                                                emit8(0xDD)
+                                                emit8(0xD8)
+                                            end
+                                        end
+                                        emit8(0xD9)
+                                        emit8(0x1C)
+                                        emit8(0x24)
+                                        emitMovssXmmFromMem(xa, 4, 0)
+                                        emit8(0x48)
+                                        emit8(0x83)
+                                        emit8(0xC4)
+                                        emit8(0x10)
+                                    else
+                                        # бинарные: arg1 в отдельном xmm
+                                        var xb: int = allocXmmReg()
+                                        if xb < 0
+                                            xb = 0
+                                        end
+                                        emitFloatLoadFromBP(xb, ssixValOrStoOff(ssixArgVal[1]))
+                                        if mid == 10
+                                            # atan2(y, x): fpatan (st0=x, st1=y)
+                                            emit8(0x48)
+                                            emit8(0x83)
+                                            emit8(0xEC)
+                                            emit8(0x10)
+                                            emitMovssXmmToMem(xa, 4, 0)
+                                            emit8(0xD9)
+                                            emit8(0x04)
+                                            emit8(0x24)
+                                            emitMovssXmmToMem(xb, 4, 0)
+                                            emit8(0xD9)
+                                            emit8(0x04)
+                                            emit8(0x24)
+                                            emit8(0xD9)
+                                            emit8(0xF3)
+                                            emit8(0xD9)
+                                            emit8(0x1C)
+                                            emit8(0x24)
+                                            emitMovssXmmFromMem(xa, 4, 0)
+                                            emit8(0x48)
+                                            emit8(0x83)
+                                            emit8(0xC4)
+                                            emit8(0x10)
+                                        else
+                                            if mid == 11
+                                                emitMinss(xa, xb)
+                                            else
+                                                if mid == 12
+                                                    emitMaxss(xa, xb)
+                                                else
+                                                    if mid == 13
+                                                        # fmod: a - trunc(a/b)*b
+                                                        var tf: int = allocXmmReg()
+                                                        if tf < 0
+                                                            tf = xa
+                                                        end
+                                                        emitMovssXmm(tf, xa)
+                                                        emitDivss(tf, xb)
+                                                        emitRoundss(tf, tf, 3)
+                                                        emitMulss(tf, xb)
+                                                        emitSubss(xa, tf)
+                                                        if tf != xa
+                                                            freeXmmReg(tf)
+                                                        end
+                                                    else
+                                                        # pow: x^y = exp2(y*log2(x)) через x87
+                                                        emit8(0x48)
+                                                        emit8(0x83)
+                                                        emit8(0xEC)
+                                                        emit8(0x10)
+                                                        emitMovssXmmToMem(xb, 4, 0)
+                                                        emit8(0xD9)
+                                                        emit8(0x04)
+                                                        emit8(0x24)
+                                                        emitMovssXmmToMem(xa, 4, 0)
+                                                        emit8(0xD9)
+                                                        emit8(0x04)
+                                                        emit8(0x24)
+                                                        emit8(0xD9)
+                                                        emit8(0xF1)
+                                                        emit8(0xD9)
+                                                        emit8(0xC0)
+                                                        emit8(0xD9)
+                                                        emit8(0xFC)
+                                                        emit8(0xDC)
+                                                        emit8(0xE9)
+                                                        emit8(0xD9)
+                                                        emit8(0xC9)
+                                                        emit8(0xD9)
+                                                        emit8(0xF0)
+                                                        emit8(0xD9)
+                                                        emit8(0xE8)
+                                                        emit8(0xDE)
+                                                        emit8(0xC1)
+                                                        emit8(0xD9)
+                                                        emit8(0xFD)
+                                                        emit8(0xDD)
+                                                        emit8(0xD9)
+                                                        emit8(0xD9)
+                                                        emit8(0x1C)
+                                                        emit8(0x24)
+                                                        emitMovssXmmFromMem(xa, 4, 0)
+                                                        emit8(0x48)
+                                                        emit8(0x83)
+                                                        emit8(0xC4)
+                                                        emit8(0x10)
+                                                    end
+                                                end
+                                            end
+                                        end
+                                        freeXmmReg(xb)
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+            if dstM != 0
+                emitFloatStoreToBP(xa, ssixValOrStoOff(dstM))
+            end
+            freeXmmReg(xa)
+            return 0
+        end
+        # ---- динамические массивы []T (порт cgEmitArr*) ----
+        # Аргументы лежат в слотах (ARG снял цвета), поэтому указатель
+        # читается через ssixLoadValInto. После ssixSpillLiveAcrossCall()
+        # оставшиеся цвета только у мёртвых значений — регистры rax/rcx/rdx/
+        # rbx/rsi/rdi можно клобберить, r8 вообще не раскрашивается. Вызовов
+        # нет (heap-последовательности инлайновые) — выравнивание стека и
+        # push/pop не нужны.
+        if bc == SSIR_B_ARRLEN
+            # arrLen(a) -> int: [p-16] для ненулевого p, иначе 0
+            var dstAL: int = ssirDst[i]
+            ssixLoadValInto(ssixArgVal[0], 0)          # rax = p
+            emit8(0x48)
+            emit8(0x85)
+            emit8(0xC0)                                # test rax,rax
+            var zAL: int = newLabel()
+            var dAL: int = newLabel()
+            emitJccRaw(0x84, zAL)                      # jz zAL (p == 0)
+            emit8(0x48)
+            emit8(0x8B)
+            emit8(0x40)
+            emit8(0xF0)                                # mov rax,[rax-16]
+            emitJmp(dAL)
+            emitLabel(zAL)
+            emit8(0x31)
+            emit8(0xC0)                                # xor eax,eax
+            emitLabel(dAL)
+            if dstAL != 0
+                ssixGpPut(dstAL, 0, 0)                 # результат из rax
+            end
+            return 0
+        end
+        if bc == SSIR_B_ARRPOP
+            # arrPop(a) -> T: [p-16] уменьшается, элемент из [p+len*8];
+            # нулевой указатель или пустой массив -> exit(1)
+            var dstAP: int = ssirDst[i]
+            ssixLoadValInto(ssixArgVal[0], 7)          # rdi = p
+            emit8(0x48)
+            emit8(0x85)
+            emit8(0xFF)                                # test rdi,rdi
+            var okAP: int = newLabel()
+            emitJccRaw(0x85, okAP)                     # jnz okAP
+            cgEmitExit1()
+            emitLabel(okAP)
+            emit8(0x48)
+            emit8(0x8B)
+            emit8(0x4F)
+            emit8(0xF0)                                # mov rcx,[rdi-16] (len)
+            emit8(0x48)
+            emit8(0x85)
+            emit8(0xC9)                                # test rcx,rcx
+            var ok2AP: int = newLabel()
+            emitJccRaw(0x85, ok2AP)                    # jnz ok2AP
+            cgEmitExit1()
+            emitLabel(ok2AP)
+            emit8(0x48)
+            emit8(0xFF)
+            emit8(0xC9)                                # dec rcx
+            emit8(0x48)
+            emit8(0x89)
+            emit8(0x4F)
+            emit8(0xF0)                                # mov [rdi-16],rcx
+            emit8(0x48)
+            emit8(0x8B)
+            emit8(0x04)
+            emit8(0xCF)                                # mov rax,[rdi+rcx*8]
+            if dstAP != 0
+                ssixGpPut(dstAP, 0, 0)
+            end
+            return 0
+        end
+        if bc == SSIR_B_ARRFREE
+            # arrFree(a): слот переменной = 0, блок [p-16] уходит в
+            # free-list (значение выражения — отдельный CONST 0 в ssa_ir)
+            var dstAF: int = ssirDst[i]
+            ssixLoadValInto(ssixArgVal[0], 7)          # rdi = p
+            emit8(0x31)
+            emit8(0xC0)                                # xor eax,eax
+            if dstAF != 0
+                ssixGpPut(dstAF, 0, 0)                 # слот = NULL
+            end
+            emit8(0x48)
+            emit8(0x85)
+            emit8(0xFF)                                # test rdi,rdi
+            var skAF: int = newLabel()
+            emitJccRaw(0x84, skAF)                     # jz skAF (p == 0)
+            emitMovReg(1, 7)                           # rcx = p
+            cgEmitHeapFreeSeq()
+            emitLabel(skAF)
+            return 0
+        end
+        if bc == SSIR_B_ARRPUSH
+            # arrPush(a, v): рост cap*2 (старт 8), копия + free, запись
+            # элемента в [p+len*8]; rdi = текущий p, cap*2 живёт в rsi,
+            # новый p — в rbx, старый p для free — в r8
+            var dstPS: int = ssirDst[i]
+            ssixLoadValInto(ssixArgVal[0], 7)          # rdi = p
+            var lgrow: int = newLabel()
+            var lstore: int = newLabel()
+            var lfresh: int = newLabel()
+            var lhave: int = newLabel()
+            var lok: int = newLabel()
+            var lnolen: int = newLabel()
+            var lcopied: int = newLabel()
+            emit8(0x48)
+            emit8(0x85)
+            emit8(0xFF)                                # test rdi,rdi
+            emitJccRaw(0x84, lgrow)                    # jz lgrow (первый push)
+            emit8(0x48)
+            emit8(0x8B)
+            emit8(0x4F)
+            emit8(0xF8)                                # mov rcx,[rdi-8] (cap)
+            emit8(0x48)
+            emit8(0x8B)
+            emit8(0x47)
+            emit8(0xF0)                                # mov rax,[rdi-16] (len)
+            emit8(0x48)
+            emit8(0x39)
+            emit8(0xC1)                                # cmp rcx,rax
+            emitJccRaw(0x86, lgrow)                    # jbe lgrow (cap <= len)
+            emitJmp(lstore)                            # места хватает
+            emitLabel(lgrow)
+            emit8(0x48)
+            emit8(0x85)
+            emit8(0xFF)                                # test rdi,rdi
+            emitJccRaw(0x84, lfresh)                   # jz lfresh (p == 0)
+            emit8(0x48)
+            emit8(0x8B)
+            emit8(0x4F)
+            emit8(0xF8)                                # mov rcx,[rdi-8]
+            emit8(0x48)
+            emit8(0x85)
+            emit8(0xC9)                                # test rcx,rcx
+            emitJccRaw(0x85, lhave)                    # jnz lhave
+            emitLabel(lfresh)
             emit8(0xB9)
-            emit32(0)                    # r9d = 0
-            emitMovRegImm(0, 9)          # rax = 9 (mmap)
-            emit8(0x0F)
-            emit8(0x05)                  # syscall
-            ssixGpPut(dst, 0, 1)
+            emit32(4)                                  # mov ecx,4
+            emitLabel(lhave)
+            emit8(0x48)
+            emit8(0xD1)
+            emit8(0xE1)                                # shl rcx,1 (cap*2)
+            emitMovReg(6, 1)                           # rsi = cap*2 (через alloc)
+            emit8(0x48)
+            emit8(0x6B)
+            emit8(0xC9)
+            emit8(0x08)                                # imul rcx,rcx,8
+            emit8(0x48)
+            emit8(0x83)
+            emit8(0xC1)
+            emit8(0x10)                                # add rcx,16 (заголовок)
+            cgEmitHeapAllocSeq()                       # rax = новый блок
+            emit8(0x48)
+            emit8(0x85)
+            emit8(0xC0)                                # test rax,rax
+            emitJccRaw(0x85, lok)                      # jnz lok
+            cgEmitExit1()                              # OOM -> exit(1)
+            emitLabel(lok)
+            emit8(0x48)
+            emit8(0x89)
+            emit8(0xC3)                                # mov rbx,rax (новый p)
+            emit8(0x48)
+            emit8(0x89)
+            emit8(0x73)
+            emit8(0xF8)                                # mov [rbx-8],rsi (cap)
+            emit8(0x31)
+            emit8(0xC9)                                # xor ecx,ecx
+            emit8(0x48)
+            emit8(0x85)
+            emit8(0xFF)                                # test rdi,rdi
+            emitJccRaw(0x84, lnolen)                   # jz lnolen (len = 0)
+            emit8(0x48)
+            emit8(0x8B)
+            emit8(0x4F)
+            emit8(0xF0)                                # mov rcx,[rdi-16] (len)
+            emitLabel(lnolen)
+            emit8(0x48)
+            emit8(0x89)
+            emit8(0x4B)
+            emit8(0xF0)                                # mov [rbx-16],rcx
+            emit8(0x48)
+            emit8(0x85)
+            emit8(0xFF)                                # test rdi,rdi
+            emitJccRaw(0x84, lcopied)                  # jz lcopied (нет данных)
+            emit8(0x49)
+            emit8(0x89)
+            emit8(0xF8)                                # mov r8,rdi (старый p)
+            emit8(0x48)
+            emit8(0x6B)
+            emit8(0xD1)
+            emit8(0x08)                                # imul rdx,rcx,8 (байты)
+            emit8(0x48)
+            emit8(0x89)
+            emit8(0xFE)                                # mov rsi,rdi (src)
+            emit8(0x48)
+            emit8(0x89)
+            emit8(0xDF)                                # mov rdi,rbx (dst)
+            emit8(0x48)
+            emit8(0x89)
+            emit8(0xD1)                                # mov rcx,rdx (count)
+            emit8(0xFC)                                # cld
+            emit8(0xF3)
+            emit8(0xA4)                                # rep movsb
+            emit8(0x4C)
+            emit8(0x89)
+            emit8(0xC1)                                # mov rcx,r8 (старый p)
+            cgEmitHeapFreeSeq()                        # free старого блока
+            emitLabel(lcopied)
+            emit8(0x48)
+            emit8(0x89)
+            emit8(0xDF)                                # mov rdi,rbx (текущий p)
+            emitLabel(lstore)
+            ssixLoadValInto(ssixArgVal[1], 0)          # rax = значение
+            emit8(0x48)
+            emit8(0x8B)
+            emit8(0x4F)
+            emit8(0xF0)                                # mov rcx,[rdi-16] (len)
+            emit8(0x48)
+            emit8(0x89)
+            emit8(0x04)
+            emit8(0xCF)                                # mov [rdi+rcx*8],rax
+            emit8(0x48)
+            emit8(0xFF)
+            emit8(0xC1)                                # inc rcx
+            emit8(0x48)
+            emit8(0x89)
+            emit8(0x4F)
+            emit8(0xF0)                                # mov [rdi-16],rcx
+            if dstPS != 0
+                ssixGpPut(dstPS, 7, 0)                 # слот = новый p
+            end
             return 0
         end
         var kind: int = bc
@@ -2782,7 +4599,7 @@ func ssixEmitInst(b: int, i: int) -> int
                 if x < 0
                     x = 0
                 end
-                emitFloatLoadFromBP(x, ssixValOff(av))
+                emitFloatLoadFromBP(x, ssixValOrStoOff(av))
                 if kind == SSIR_B_PRINT_FLT_E
                     ssixEmitPrintFloat(x, 2, nl)
                 else
@@ -2797,28 +4614,78 @@ func ssixEmitInst(b: int, i: int) -> int
         ssixSpillLiveAcrossCall()
         var cfi: int = ssirId[i]
         var argc: int = ssirB[i]
+        var isStructRetCall: int = 0
+        if ssirFnRet[cfi] == SSIR_T_STRUCT
+            isStructRetCall = 1
+        end
+        # (c) фикс clobber: все цветные значения-аргументы (включая sret)
+        # фиксируем в их value-слотах и обнуляем цвета до загрузки ABI-регистров,
+        # чтобы аргументы читались только из слотов и не зависели от порядка
+        # загрузки param-регистров.
+        var nSpill: int = argc
+        if isStructRetCall == 1
+            nSpill = argc + 1
+        end
+        var kSp: int = 0
+        while kSp < nSpill
+            var spv: int = ssixArgVal[kSp]
+            if spv >= 1 && ssixColG[spv] != 0
+                emitStoreRegToBP64(ssixColG[spv], ssixValOff(spv))
+                ssixColG[spv] = 0
+            end
+            kSp = kSp + 1
+        end
+        # (b) аргументы k>=6 — на стек (push в обратном порядке).
+        # r10 — scratch вне ABI param-регистров и вне пула.
+        var nStack: int = 0
+        if argc > 6
+            nStack = argc - 6
+        end
+        var padStack: int = 0
+        if (nStack & 1) == 1
+            ssixSubRsp(8)
+            padStack = 8
+        end
+        var kStk: int = argc - 1
+        while kStk >= 6
+            var avStk: int = ssixArgVal[kStk]
+            ssixLoadValInto(avStk, 10)
+            ssixPushReg(10)
+            kStk = kStk - 1
+        end
+        # (a) скрытый sret-указатель для структурного возврата -> r15
+        if isStructRetCall == 1
+            var svSret: int = ssixArgVal[argc]
+            ssixLoadValInto(svSret, 15)
+        end
+        # регистровые аргументы k<6: грузим напрямую из слотов (все цветные
+        # аргументы уже зафиксированы выше) — без временных регистров.
         var k2: int = 0
-        while k2 < argc
+        var nRegArgs: int = argc
+        if nRegArgs > 6
+            nRegArgs = 6
+        end
+        while k2 < nRegArgs
             var cav: int = ssixArgVal[k2]
             if ssirFnParamType[cfi * 64 + k2] == SSIR_T_FLOAT
-                emitFloatLoadFromBP(k2, ssixValOff(cav))
+                emitFloatLoadFromBP(k2, ssixValOrStoOff(cav))
             else
                 var pg2: int = ssixGpParamReg(k2)
-                var rv: int = ssixGpGet(cav)
-                emitMovReg(pg2, rv)
-                if ssixColG[cav] == 0
-                    freeReg(rv)
-                end
+                ssixLoadValInto(cav, pg2)
             end
             k2 = k2 + 1
         end
         emit8(0xE8)
         cgPushCallFix(cgCodeLen, ssirFnSym[cfi])
         emit32(0)
+        if padStack != 0 || nStack != 0
+            ssixAddRsp(padStack + nStack * 8)
+        end
         var dst: int = ssirDst[i]
-        if ssirFnRet[cfi] != SSIR_T_VOID
-            if ssirFnRet[cfi] == SSIR_T_FLOAT
-                emitFloatStoreToBP(0, ssixValOff(dst))
+        var retC: int = ssirFnRet[cfi]
+        if isStructRetCall == 0 && retC != SSIR_T_VOID && dst != 0
+            if retC == SSIR_T_FLOAT
+                emitFloatStoreToBP(0, ssixValOrStoOff(dst))
             else
                 ssixGpPut(dst, 0, 1)
             end
@@ -3017,9 +4884,10 @@ func ssixEmitPrintFloat(x: int, fd: int, nl: int) -> int
     emit8(0xB0)
     emit8(0x2D)
     cgLinWriteOneByte(fd)
-    var fsSaved: int = cgRegsUsed
-    cgRegsUsed = 0
-    var fm: int = allocReg()
+    var fm: int = ssixAllocTmp()
+    if fm < 0
+        return 1
+    end
     emitMovRegImm(fm, 0x80000000)
     var fmx: int = allocXmmReg()
     if fmx < 0
@@ -3027,7 +4895,6 @@ func ssixEmitPrintFloat(x: int, fd: int, nl: int) -> int
     end
     emitMovdXmmFromGp(fmx, fm)
     freeReg(fm)
-    cgRegsUsed = fsSaved
     emitXorps(0, fmx)
     freeXmmReg(fmx)
     emitLabel(lblSkipNeg)

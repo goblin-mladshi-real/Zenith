@@ -24,7 +24,10 @@ use cg_zast
 # parser+ast+lower+opt+lexer): jfix=8724, labels=7797, call=4088,
 # global=3379, go=384 — потолок 8192 был превышен, отсюда и ошибка
 # "too many jump fixups" на test-cgfront. 65536 даёт ~7x запаса.
-const CG_JFIX_MAX: int = 65536
+# --ir/SSA-путь создаёт меток заметно больше (на каждое cmp/блок/phi), а
+# счётчик меток общий на единицу компиляции — для src/main.z 65536 не хватило
+# ("too many labels"), отсюда подъём до 1048576.
+const CG_JFIX_MAX: int = 1048576
 
 # Внутренняя куча Zenith (bump-хип в .bss, 64 MiB) — слишком мало для
 # 17.6-мегабайтового js-блоба: рост cgCode/cgImg упирался в её потолок,
@@ -397,6 +400,10 @@ var cgWlUsed: int = 0
 var cgVkSurfaceUsed: int = 0
 var cgDisasmUsed: int = 0
 var cgHttpDlUsed: int = 0
+var cgZthrUsed: int = 0
+# -j<n>: параллельные джобы компиляции. Парсится в main.z (arg loop),
+# читает ssa_x64.z (число итераций хвостовой пачки DCE+MemCSE).
+var gJobs: int = 1
 
 # Ещё скалярные RVA, которые двигает fixupSectionRVAs (codegen.h:485,523..529,
 # 835..836, 878..881). Дефолты все 0; на Linux-пути net*/font*/embedded*/
@@ -2127,9 +2134,9 @@ end
 
 # ===================== labels =====================
 
-var cgLabelPos: [65536]int
-var cgFixPos: [65536]int
-var cgFixLabel: [65536]int
+var cgLabelPos: [1048576]int
+var cgFixPos: [1048576]int
+var cgFixLabel: [1048576]int
 var cgFixN: int = 0
 var cgSpillBase: int = 0
 

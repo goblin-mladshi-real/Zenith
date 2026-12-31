@@ -1,0 +1,33 @@
+app console
+
+func main() -> int
+    var a: int = 7
+    var b: int = 3
+    print(a + b)
+    println("")
+    print(a - b)
+    println("")
+    print(a * b)
+    println("")
+    print(a / b)
+    println("")
+    print(a % b)
+    println("")
+    print(a & b)
+    println("")
+    print(a | b)
+    println("")
+    print(a << 1)
+    println("")
+    print(a >> 1)
+    println("")
+    print(a > b)
+    println("")
+    print(a < b)
+    println("")
+    print(a == b)
+    println("")
+    print(-a)
+    println("")
+    return 0
+end

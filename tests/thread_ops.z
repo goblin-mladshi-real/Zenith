@@ -1,0 +1,33 @@
+app console
+
+func worker(x: int) -> int
+    return x * 2
+end
+
+func main() -> int
+    var mtx: int = 0
+    var h: int = thread_spawn(worker, 21)
+    print(h)
+    println("")
+    var r: int = thread_join(h)
+    print(r)
+    println("")
+    print(thread_count())
+    println("")
+    print(thread_id() > 0)
+    println("")
+    thread_yield()
+    var m: int = mutex_lock(&mtx)
+    print(m)
+    println("")
+    print(mutex_trylock(&mtx))
+    println("")
+    print(mutex_unlock(&mtx))
+    println("")
+    print(thread_alive(h))
+    println("")
+    thread_sleep(5)
+    print(42)
+    println("")
+    return 0
+end

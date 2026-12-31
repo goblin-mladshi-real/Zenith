@@ -1,0 +1,22 @@
+app console
+
+func main() -> int
+    var arr: [4]int
+    var i: int = 0
+    while i < 4
+        arr[i] = i * 10
+        i = i + 1
+    end
+    var s: int = 0
+    i = 0
+    while i < 4
+        s = s + arr[i]
+        i = i + 1
+    end
+    print(s)
+    println("")
+    var m: int = arr[2]
+    print(m)
+    println("")
+    return 0
+end

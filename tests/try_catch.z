@@ -1,0 +1,12 @@
+app console
+
+func main() -> int
+    try
+        throw(5)
+    catch
+        func handler(e: int) -> int
+            return e * 2
+        end
+    end
+    return 0
+end

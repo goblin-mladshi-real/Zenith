@@ -1,0 +1,17 @@
+app console
+
+struct Pt
+    var x: int
+    var y: int
+end
+
+func main() -> int
+    var p: Pt
+    p.x = 7
+    p.y = 9
+    print(p.x)
+    println("")
+    print(p.y)
+    println("")
+    return 0
+end

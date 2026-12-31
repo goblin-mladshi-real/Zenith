@@ -10,13 +10,17 @@
 # Поддержано (MVP): функции с параметрами int/bool/float/string/ptr,
 # локальные переменные, + - * / // % & | ^ << >>, сравнения, && ||,
 # if/else, while, loop, for, break/continue, return, вызовы, print/println,
-# exit, itof/ftoi. Всё остальное (классы, структуры, массивы, глобалы,
-# extern/import, switch, asm, member/deref/addr-of) — явная ошибка.
+# exit, itof/ftoi.
+# Глобалы (по имени), структуры (локальные/параметры/глобалы),
+# member/дeref/addr-of (&x, *p, t.f, t.f = v, *p = v), switch, inline asm
+# (asm/asm32), адреса/загрузки/сохранения (LADDR/GADDR/LOAD/STORE), а
+# также встроенные peek/poke/alloc/free/http_download и математические
+# intrinsics (sqrt abs floor ceil trunc pow sin cos tan atan2 min max fmod neg).
 
 # ===================== capacities =====================
 const SSIR_MAX_FUNCS: int = 2048
-const SSIR_MAX_BLOCKS: int = 16384
-const SSIR_MAX_INSTS: int = 262144
+const SSIR_MAX_BLOCKS: int = 262144
+const SSIR_MAX_INSTS: int = 1048576
 const SSIR_MAX_REGS: int = 262144
 const SSIR_MAX_VARS: int = 16384
 const SSIR_MAX_DEFS: int = 65536
@@ -44,6 +48,14 @@ const SSIR_RET: int = 13
 const SSIR_PARAM: int = 14
 const SSIR_ALOAD: int = 15
 const SSIR_ASTORE: int = 16
+const SSIR_LADDR: int = 17
+const SSIR_GADDR: int = 18
+const SSIR_LOAD: int = 19
+const SSIR_STORE: int = 20
+const SSIR_ASM: int = 21
+# адрес пользовательской функции как значение (thread_spawn(worker, ...)):
+# lea r64,[rip+rel32] через cgPushCallFix, как в cgEmitIdentName
+const SSIR_FREF: int = 22
 
 # binary op ids
 const SSIR_ADD: int = 1
@@ -92,9 +104,23 @@ const SSIR_B_PRINT_STR_E: int = 5
 const SSIR_B_PRINT_FLT_E: int = 6
 const SSIR_B_EXIT: int = 7
 const SSIR_B_ALLOC: int = 8
+const SSIR_B_PEEK: int = 9
+const SSIR_B_POKE: int = 10
+const SSIR_B_FREE: int = 11
+const SSIR_B_HTTPDL: int = 12
+const SSIR_B_MATH: int = 13
 
 # newline flag OR-ed into a print builtin id
 const SSIR_B_NL: int = 16
+# 17..22 заняты печатью с переводом строки (код | SSIR_B_NL) — новые
+# билтины начинаются с 23
+const SSIR_B_ARRLEN: int = 23
+const SSIR_B_ARRPOP: int = 24
+const SSIR_B_ARRFREE: int = 25
+const SSIR_B_ARRPUSH: int = 26
+# thread builtins (tools/zthr.c zthr_entry): op лежит в imm, аргументы
+# (argc 0..2) идут в rsi/rdx, вызов общего blob (src/cg_zthr_blob.z)
+const SSIR_B_ZTHR: int = 27
 
 # type codes: 0..15 = value kinds, +16 = pointer
 const SSIR_T_INT: int = 0
@@ -103,11 +129,13 @@ const SSIR_T_BOOL: int = 2
 const SSIR_T_VOID: int = 3
 const SSIR_T_STRING: int = 4
 const SSIR_T_PTR: int = 16
+const SSIR_T_STRUCT: int = 9
 
 # raw register kinds
 const SSIR_K_TEMP: int = 0
 const SSIR_K_VAR: int = 1
 const SSIR_K_PARAM: int = 2
+const SSIR_K_STO: int = 3
 
 # ===================== state =====================
 var ssirErr: int = 0
@@ -122,8 +150,8 @@ var ssirFnEmit: [2048]int
 var ssirFnRet: [2048]int
 var ssirFnNParam: [2048]int
 var ssirFnParam0: [2048]int
-var ssirFnParamReg: [16384]int
-var ssirFnParamType: [131072]int   # per function: 64 slots * TC
+var ssirFnParamReg: [1048576]int
+var ssirFnParamType: [2097152]int   # per function: 64 slots * TC
 var ssirParamRegN: int = 0
 var ssirFnEntry: [2048]int
 var ssirFnB0: [2048]int
@@ -138,82 +166,93 @@ var ssirFnN: int = 0
 
 # blocks
 var ssirBN: int = 0
-var ssirBFn: [16384]int
-var ssirBHead: [16384]int
-var ssirBTail: [16384]int
-var ssirBNext: [262144]int
-var ssirBTerm: [16384]int
-var ssirBPredN: [16384]int
-var ssirBPred: [131072]int          # stride 8
-var ssirBSuccN: [16384]int
-var ssirBSucc: [131072]int          # stride 8
-var ssirBIdom: [16384]int
-var ssirBRpo: [16384]int
-var ssirBReach: [16384]int
-var ssirBPhiHead: [16384]int
-var ssirBDfN: [16384]int
-var ssirBDf: [131072]int            # stride 8
-var ssirBChildHead: [16384]int
-var ssirBChildNext: [16384]int
+var ssirBFn: [1048576]int
+var ssirBHead: [1048576]int
+var ssirBTail: [1048576]int
+var ssirBNext: [1048576]int
+var ssirBTerm: [1048576]int
+var ssirBPredN: [1048576]int
+var ssirBPred: [2097152]int          # stride 8
+var ssirBSuccN: [1048576]int
+var ssirBSucc: [2097152]int          # stride 8
+var ssirBIdom: [1048576]int
+var ssirBRpo: [1048576]int
+var ssirBReach: [1048576]int
+var ssirBPhiHead: [1048576]int
+var ssirBDfN: [1048576]int
+var ssirBDf: [2097152]int            # stride 8
+var ssirBChildHead: [1048576]int
+var ssirBChildNext: [1048576]int
 
 # raw instructions (consume; final SSA operands are rewritten in place)
 var ssirIN: int = 0
-var ssirOp: [262144]int
-var ssirDst: [262144]int
-var ssirA: [262144]int
-var ssirB: [262144]int
-var ssirC: [262144]int
-var ssirImm: [262144]int
-var ssirId: [262144]int
-var ssirType: [262144]int
+var ssirOp: [1048576]int
+var ssirDst: [1048576]int
+var ssirA: [1048576]int
+var ssirB: [1048576]int
+var ssirC: [1048576]int
+var ssirImm: [1048576]int
+var ssirId: [1048576]int
+var ssirType: [1048576]int
 
 # raw registers
 var ssirRVN: int = 0
-var ssirRVType: [262144]int
-var ssirRVKind: [262144]int
-var ssirRVName: [262144]int
-var ssirRVCur: [262144]int          # temp -> current SSA value
-var ssirRVVar: [262144]int          # kind>=1 -> compact var index
+var ssirRVType: [1048576]int
+var ssirRVKind: [1048576]int
+var ssirRVName: [1048576]int
+var ssirRVCur: [1048576]int          # temp -> current SSA value
+var ssirRVVar: [1048576]int          # kind>=1 -> compact var index
 
 # current function var map (name strId -> raw reg)
 var ssirVarN: int = 0
-var ssirVarName: [16384]int
-var ssirVarReg: [16384]int
+var ssirVarName: [1048576]int
+var ssirVarReg: [1048576]int
 
 # compact list of kind>=1 registers (per whole build)
 var ssirVVarN: int = 0
-var ssirVVarRaw: [16384]int
+var ssirVVarRaw: [1048576]int
 
 # def lists
 var ssirDefN: int = 0
-var ssirDefBlock: [65536]int
-var ssirDefNext: [65536]int
-var ssirVarDefHead: [16384]int
+var ssirDefBlock: [262144]int
+var ssirDefNext: [262144]int
+var ssirVarDefHead: [1048576]int
 
 # phis
 var ssirPhiN: int = 0
-var ssirPhiBlock: [65536]int
-var ssirPhiVi: [65536]int
-var ssirPhiRaw: [65536]int
-var ssirPhiDst: [65536]int
-var ssirPhiInHead: [65536]int
-var ssirPhiNext: [65536]int
+var ssirPhiBlock: [262144]int
+var ssirPhiVi: [262144]int
+var ssirPhiRaw: [262144]int
+var ssirPhiDst: [262144]int
+var ssirPhiInHead: [262144]int
+var ssirPhiNext: [262144]int
 var ssirPhiInN: int = 0
-var ssirPhiInVal: [262144]int
-var ssirPhiInBlock: [262144]int
-var ssirPhiInNext: [262144]int
+var ssirPhiInVal: [1048576]int
+var ssirPhiInBlock: [1048576]int
+var ssirPhiInNext: [1048576]int
 
 # SSA values
 var ssirVN: int = 0
-var ssirVType: [262144]int
-var ssirVName: [262144]int
+var ssirVType: [1048576]int
+var ssirVName: [1048576]int
+# storage-значения: определения этих SSA-значений пишут байты storage-слота
+# (чтение идёт LADDR+LOAD); ssirVStoSize — размер слота в байтах.
+var ssirVSto: [1048576]int
+var ssirVStoSize: [1048576]int
+var ssirVStoRaw: [1048576]int   # сырой регистр storage-значения (общий слот)
+# размер storage-слота сырого STO-региса (байты), заполняется при объявлении
+var ssirRVSize: [1048576]int
+# функция содержит asm-блок (PARAM в обратном порядке, без раскраски)
+var ssirFnIsAsm: [2048]int
+# слова типа возвращаемого значения (для размера структурного возврата)
+var ssirFnRetW: [2048]int
 
 # dominator-tree rename stacks
-var ssirVarTop: [262144]int
+var ssirVarTop: [1048576]int
 var ssirPushN: int = 0
-var ssirPushVar: [65536]int
-var ssirPushPrev: [65536]int
-var ssirPushVal: [65536]int
+var ssirPushVar: [262144]int
+var ssirPushPrev: [262144]int
+var ssirPushVal: [262144]int
 
 # lowering context
 var ssirCurFn: int = -1
@@ -229,7 +268,7 @@ var ssirOut: [4096]int
 var ssirOutN: int = 0
 
 # scratch worklist for phi insertion
-var ssirWork: [16384]int
+var ssirWork: [1048576]int
 var ssirWorkN: int = 0
 
 # scratch type for for-loop counters (all words 0 = int)
@@ -441,8 +480,14 @@ func ssirTypeOk(tc: int) -> int
     if k == SSIR_T_INT || k == SSIR_T_FLOAT || k == SSIR_T_BOOL || k == SSIR_T_STRING
         return 1
     end
+    if k == SSIR_T_STRUCT
+        return 1
+    end
     if tc >= 16
         if k == SSIR_T_INT || k == SSIR_T_FLOAT || k == SSIR_T_BOOL || k == SSIR_T_STRING
+            return 1
+        end
+        if k == SSIR_T_STRUCT
             return 1
         end
     end
@@ -707,6 +752,7 @@ func ssirCollectFuncs()
             # in an earlier function than the callee.
             var rt: int = ssirTC(cgFAddr(fid, 3))
             ssirFnRet[fi] = rt
+            ssirFnRetW[fi] = cgFAddr(fid, 3)
             var ps: int = cgF(fid, 1)
             var pl: int = cgF(fid, 2)
             var pn: int = pl / 7
@@ -725,25 +771,176 @@ func ssirCollectFuncs()
     end
 end
 
-# ===================== variable setup =====================
-var ssirArrLen: [262144]int
-var ssirArrElem: [262144]int
+# ===== demoted (address-taken) locals =====
+# Имена локалов, по которым есть N_ADDROF(f1==0): такие локалы становятся
+# storage entries (новый raw reg kind SSIR_K_STO); чтение = LADDR+LOAD,
+# запись = STORE, нули заполняются в момент объявления.
 
-# размер элемента массива (8 байт = int/float/string/ptr; bool = 4)
-func ssirArrElemSize(elemTC: int) -> int
-    if elemTC == SSIR_T_BOOL
-        return 4
+var ssirDemotedN: int = 0
+var ssirDemoted: [1048576]int
+
+func ssirIsDemoted(name: int) -> int
+    var i: int = 0
+    while i < ssirDemotedN
+        if cgStrIdsEq(ssirDemoted[i], name) == 1
+            return 1
+        end
+        i = i + 1
     end
+    return 0
+end
+
+func ssirAddDemoted(name: int)
+    var i: int = 0
+    while i < ssirDemotedN
+        if cgStrIdsEq(ssirDemoted[i], name) == 1
+            return
+        end
+        i = i + 1
+    end
+    if ssirDemotedN < 16384
+        ssirDemoted[ssirDemotedN] = name
+        ssirDemotedN = ssirDemotedN + 1
+    end
+end
+
+# поиск &x внутри выражения: N_ADDROF (7) с f1==0 — адрес имени;
+# иначе рекурсия по известным child-полям (теги см. src/cg_zast.z)
+func ssirScanExprAof(e: int)
+    if e == 0
+        return
+    end
+    var t: int = cgTag(e)
+    if t == 7
+        if cgF(e, 1) == 0
+            # f0 — имя (string id), f1 == 0
+            ssirAddDemoted(cgF(e, 0))
+        else
+            # `&(expr)`: подвыражение лежит в f1 (парсер azSet(a,1,inner))
+            ssirScanExprAof(cgF(e, 1))
+        end
+        return
+    end
+    if t == 5 || t == 9
+        # binary: f0/f1 операнды; arrayacc: f0 база, f1 индекс
+        ssirScanExprAof(cgF(e, 0))
+        ssirScanExprAof(cgF(e, 1))
+        return
+    end
+    if t == 8
+        # N_UNARY: f0 — оператор (string id!), операнд в f1
+        ssirScanExprAof(cgF(e, 1))
+        return
+    end
+    if t == 6 || t == 4
+        # deref / member: f0 — операнд
+        ssirScanExprAof(cgF(e, 0))
+        return
+    end
+    if t == 10
+        # call: аргументы в side-списке f2 (штук f3)
+        var as: int = cgF(e, 2)
+        var an: int = cgF(e, 3)
+        var ai: int = 0
+        while ai < an
+            ssirScanExprAof(cgSide(as + ai))
+            ai = ai + 1
+        end
+        return
+    end
+end
+
+# пре-пасс по стор-списку: N_ADDROF с f1==0 -> имя demoted
+func ssirPrePassDemoted(start: int, len: int)
+    var i: int = 0
+    while i < len
+        var sid: int = cgSide(start + i)
+        if sid != 0
+            var t: int = cgTag(sid)
+            if t == 7
+                if cgF(sid, 1) == 0
+                    # f0 — имя (string id), сканировать его как узел нельзя:
+                    # cgNodeAddr(name_id) уходит в зону строк
+                    ssirAddDemoted(cgF(sid, 0))
+                else
+                    # `&(expr)`: подвыражение в f1
+                    ssirScanExprAof(cgF(sid, 1))
+                end
+            else if t == 12
+                # vardecl: инициализатор f7
+                ssirScanExprAof(cgF(sid, 7))
+            else if t == 13 || t == 14 || t == 26
+                # return / exprstmt / throw: выражение f0
+                ssirScanExprAof(cgF(sid, 0))
+            else if t == 15
+                # assign: индекс f3, значение f4
+                ssirScanExprAof(cgF(sid, 3))
+                ssirScanExprAof(cgF(sid, 4))
+            else if t == 16
+                # ptrassign: указатель f0, значение f1
+                ssirScanExprAof(cgF(sid, 0))
+                ssirScanExprAof(cgF(sid, 1))
+            else if t == 17
+                # if: условие f0, then f1/f2, else f3/f4
+                ssirScanExprAof(cgF(sid, 0))
+                ssirPrePassDemoted(cgF(sid, 1), cgF(sid, 2))
+                ssirPrePassDemoted(cgF(sid, 3), cgF(sid, 4))
+            else if t == 18
+                # while: условие f0, тело f1/f2
+                ssirScanExprAof(cgF(sid, 0))
+                ssirPrePassDemoted(cgF(sid, 1), cgF(sid, 2))
+            else if t == 19
+                ssirPrePassDemoted(cgF(sid, 0), cgF(sid, 1))
+            else if t == 24
+                # for: start f1, end f2, step f3, тело f4/f5
+                ssirScanExprAof(cgF(sid, 1))
+                ssirScanExprAof(cgF(sid, 2))
+                ssirScanExprAof(cgF(sid, 3))
+                ssirPrePassDemoted(cgF(sid, 4), cgF(sid, 5))
+            else if t == 25
+                # try: тело f0/f1, catch-тело f3/f4
+                ssirPrePassDemoted(cgF(sid, 0), cgF(sid, 1))
+                ssirPrePassDemoted(cgF(sid, 3), cgF(sid, 4))
+            else if t == 20
+                # switch: условие f0, тройки [cond, bodyStart, bodyLen]
+                ssirScanExprAof(cgF(sid, 0))
+                var sws: int = cgF(sid, 1)
+                var swl: int = cgF(sid, 2)
+                var sj: int = 0
+                while sj + 2 < swl
+                    ssirScanExprAof(cgSide(sws + sj))
+                    ssirPrePassDemoted(cgSide(sws + sj + 1), cgSide(sws + sj + 2))
+                    sj = sj + 3
+                end
+            end
+        end
+        i = i + 1
+    end
+end
+
+# адрес хранилища demoted-локала: LADDR от его сырого регистра
+func ssirDemotedAddr(raw: int) -> int
+    var dst: int = ssirNewReg(SSIR_T_PTR, SSIR_K_TEMP, 0)
+    if dst == 0
+        return 0
+    end
+    ssirEmit(SSIR_LADDR, dst, raw, 0, 0, 0, 0, SSIR_T_PTR)
+    return dst
+end
+
+# ===================== variable setup =====================
+var ssirArrLen: [1048576]int
+var ssirArrElem: [1048576]int
+
+# размер элемента массива. Согласовано с cgArrayElemStride (64-бит): bool —
+# 8 (как и в CG: слот элемента — слово), float держим 8 — ALOAD/ASTORE
+# работают словами, и статические массивы при этом самосогласованы.
+func ssirArrElemSize(elemTC: int) -> int
     return 8
 end
 
 func ssirAgainstUnsupportedVar(name: int, tp: int, arr: int) -> int
     var k: int = cgTk(tp)
-    if k == 9
-        ssirErrLit("SSA IR: struct/class locals are not supported yet: ")
-        ssirErrAppendStrId(name)
-        return 1
-    end
     if k == 5 || k == 6 || k == 7 || k == 8 || k == 10
         ssirErrLit("SSA IR: this local type is not supported yet: ")
         ssirErrAppendStrId(name)
@@ -756,6 +953,30 @@ func ssirDeclareLocal(name: int, tp: int, arr: int, kind: int) -> int
     if ssirAgainstUnsupportedVar(name, tp, arr) != 0
         return 0
     end
+    # исходный вид до перевода в storage: параметры (PARAM) инициализируются
+    # прологом (копия структуры / запись слова), zero-init им не нужен
+    var origKind: int = kind
+    # структуры и адрес-инвариантные (demoted) локалы становятся storage
+    # entries: их сырой регистр имеет вид STO. В asm-функциях storage
+    # запрещён (раскладка слотов должна совпадать с CG), всё живёт в
+    # value-слотах.
+    if ssirCurFn >= 0 && ssirFnIsAsm[ssirCurFn] != 0
+        if cgTk(tp) == 9 && cgTIsPtr(tp) == 0
+            ssirErrLit("SSA IR: struct locals are not supported in asm functions: ")
+            ssirErrAppendStrId(name)
+            return 0
+        end
+        kind = SSIR_K_VAR
+    else
+        if cgTk(tp) == 9 && cgTIsPtr(tp) == 0
+            kind = SSIR_K_STO
+        end
+        if ssirIsDemoted(name) == 1 && arr == 0
+            # массивы не demoted: &arr отдаёт указатель данных (значение слота),
+            # а не адрес слота — storage для них не нужен
+            kind = SSIR_K_STO
+        end
+    end
     var tc: int = ssirTC(tp)
     if ssirTypeOk(tc) == 0
         ssirErrLit("SSA IR: unsupported local type: ")
@@ -766,14 +987,61 @@ func ssirDeclareLocal(name: int, tp: int, arr: int, kind: int) -> int
     if reg == 0
         return 0
     end
+    if kind == SSIR_K_STO
+        # размер storage-слота (кратно 8): структура — её размер, иначе слово
+        var stsz: int = 8
+        if cgTk(tp) == 9 && cgTIsPtr(tp) == 0
+            stsz = cgStructTypeSize(tp)
+            if stsz <= 0
+                stsz = 8
+            end
+        else
+            if ssirIsFloat(tc) == 1 || tc == SSIR_T_BOOL
+                stsz = 4
+            end
+        end
+        if stsz % 8 != 0
+            stsz = stsz + 8 - (stsz % 8)
+        end
+        ssirRVSize[reg] = stsz
+        # zero-filled at declaration (параметры инициализирует пролог:
+        # их CONST затёр бы скопированное значение)
+        if origKind != SSIR_K_PARAM
+            ssirEmit(SSIR_CONST, reg, 0, 0, 0, 0, 0, tc)
+        end
+    end
     if arr != 0
         if arr < 0
-            ssirErrLit("SSA IR: dynamic arrays are not supported in the SSA MVP: ")
-            ssirErrAppendStrId(name)
-            return 0
+            # динамический массив []T: слот — указатель на данные (изначально
+            # NULL), данные выделяет arrPush, заголовок [len][cap] лежит по
+            # [p-16]/[p-8]. Структурные элементы не поддерживаем: размер
+            # элемента пришлось бы брать из pointee-типа, которого в
+            # ZAST-слове не хранится.
+            var elemD: int = ssirKind(tc)
+            if elemD == SSIR_T_STRUCT
+                ssirErrLit("SSA IR: dynamic struct arrays are not supported: ")
+                ssirErrAppendStrId(name)
+                return 0
+            end
+            ssirArrLen[reg] = 0 - 1
+            ssirArrElem[reg] = elemD
+            if origKind != SSIR_K_PARAM
+                ssirEmit(SSIR_CONST, reg, 0, 0, 0, 0, 0, tc)
+            end
+            ssirVarAdd(name, reg)
+            cgVarPut(name, 0, tp, 0, 0, 0)
+            return reg
         end
         var elemK: int = ssirKind(tc)
-        var sz: int = arr * ssirArrElemSize(elemK)
+        var esz: int = ssirArrElemSize(elemK)
+        if elemK == SSIR_T_STRUCT
+            # массив структур: размер элемента — размер структуры
+            esz = cgStructTypeSize(tp)
+            if esz <= 0
+                esz = 8
+            end
+        end
+        var sz: int = arr * esz
         ssirArrLen[reg] = arr
         ssirArrElem[reg] = elemK
         ssirEmit(SSIR_BCALL, reg, 0, 1, 0, sz, SSIR_B_ALLOC, 0)
@@ -826,6 +1094,19 @@ func ssirCollectLocals(start: int, len: int) -> int
                 end
                 if ssirCollectLocals(cgF(sid, 4), cgF(sid, 5)) != 0
                     return 1
+                end
+            else if t == 20
+                # switch: f1/f2 = side list of triples [ccond, bodyStart, bodyLen]
+                var sws: int = cgF(sid, 1)
+                var swl: int = cgF(sid, 2)
+                var sj: int = 0
+                while sj < swl
+                    var sbs: int = cgSide(sws + sj + 1)
+                    var sbl: int = cgSide(sws + sj + 2)
+                    if ssirCollectLocals(sbs, sbl) != 0
+                        return 1
+                    end
+                    sj = sj + 3
                 end
             end
         end
@@ -1048,19 +1329,25 @@ func ssirBinExpr(e: int) -> int
         return 0
     end
     var isF2: int = ssirIsFloat(tc)
+    # В CG, когда у бинарного выражения есть float-операнд, результат
+    # типизируется как float, а в float-пути операторы %,&,|,^,<<,>>
+    # не имеют соответствующего инструкции: результат остаётся правым
+    # операндом (cgEmitBinaryFloat падает сквозь в resultXmm = rightXmm).
+    var isBitop: int = 0
+    if code == SSIR_MOD || code == SSIR_AND || code == SSIR_OR || code == SSIR_XOR || code == SSIR_SHL || code == SSIR_SHR
+        isBitop = 1
+    end
     if isF2 == 1
-        if code == SSIR_MOD || code == SSIR_AND || code == SSIR_OR || code == SSIR_XOR || code == SSIR_SHL || code == SSIR_SHR
-            ssirErrLit("SSA IR: bit/remainder operators on float are not supported")
-            return 0
-        end
-        if code == SSIR_ADD
-            code = SSIR_FADD
-        else if code == SSIR_SUB
-            code = SSIR_FSUB
-        else if code == SSIR_MUL
-            code = SSIR_FMUL
-        else if code == SSIR_DIV
-            code = SSIR_FDIV
+        if isBitop == 0
+            if code == SSIR_ADD
+                code = SSIR_FADD
+            else if code == SSIR_SUB
+                code = SSIR_FSUB
+            else if code == SSIR_MUL
+                code = SSIR_FMUL
+            else if code == SSIR_DIV
+                code = SSIR_FDIV
+            end
         end
     end
     var atc2: int = ssirExprTC(cgF(e, 0))
@@ -1073,6 +1360,11 @@ func ssirBinExpr(e: int) -> int
     if isF2 == 1
         a2 = ssirCoerce(a2, atc2, SSIR_T_FLOAT)
         b2 = ssirCoerce(b2, btc2, SSIR_T_FLOAT)
+    end
+    if isF2 == 1 && isBitop == 1
+        # CG: битовые/остаточные операторы в float-пути не вычисляются,
+        # результат — правый операнд (уже приведён к float).
+        return b2
     end
     var r2: int = ssirNewReg(tc, SSIR_K_TEMP, 0)
     ssirEmit(SSIR_BIN, r2, a2, b2, 0, 0, code, tc)
@@ -1126,12 +1418,13 @@ func ssirBuiltinCode(name: int, tc: int, isErr: int) -> int
             code = SSIR_B_PRINT_INT
         end
     else if cgStrIs(name, "eprint") == 1 || cgStrIs(name, "eprintln") == 1 || cgStrIs(name, "eprintLn") == 1
+        # как в cg_expr.z (cgTryLinuxCall): для eprint-семейства аргумент
+        # трактуется как строковый (строка = указатель на NUL-литерал),
+        # независимо от статической типа int (например errLine(zioErr())).
         if ssirIsFloat(tc) == 1
             code = SSIR_B_PRINT_FLT_E
-        else if ssirKind(tc) == SSIR_T_STRING || ssirIsPtr(tc) != 0
-            code = SSIR_B_PRINT_STR_E
         else
-            code = SSIR_B_PRINT_INT_E
+            code = SSIR_B_PRINT_STR_E
         end
     else if cgStrIs(name, "exit") == 1
         return SSIR_B_EXIT
@@ -1208,27 +1501,22 @@ func ssirPickCall(name: int, argc: int, argp: int) -> int
     if k == 1
         return cand
     end
-    # по классам значений: float-аргумент в GP-параметр неприемлем, поэтому
-    # совпадением считаем отсутствие такой пары; при нескольких — предпочитаем
-    # точное совпадение классов (без int->float-коэрции).
+    # по классам значений: для перегрузки требуется ТОЧНОЕ совпадение классов
+    # (как cgTyArgMatches в CG) — коэрция int->float допускается только при
+    # единственном объявлении (выход выше). argp — база локального массива
+    # [64]int: элемент 8 байт, читаем через peek32(argp + j*8).
     var m: int = 0
     var picked: int = -1
-    var mex: int = 0
-    var pickedex: int = -1
     i = 0
     while i < ssirFnN
         if cgStrIdsEq(ssirFnName[i], name) == 1 && ssirFnNParam[i] == argc
             var ok: int = 1
-            var ex: int = 1
             var j: int = 0
             while j < argc
                 var pt: int = ssirFnParamType[i * SSIR_MAX_PARAM + j]
-                var ac: int = peek32(argp + j * 4)
-                if pt != SSIR_T_FLOAT && ac == SSIR_T_FLOAT
-                    ok = 0
-                end
+                var ac: int = peek32(argp + j * 8)
                 if pt != ac
-                    ex = 0
+                    ok = 0
                 end
                 j = j + 1
             end
@@ -1237,21 +1525,12 @@ func ssirPickCall(name: int, argc: int, argp: int) -> int
                     picked = i
                 end
                 m = m + 1
-                if ex == 1
-                    if mex == 0
-                        pickedex = i
-                    end
-                    mex = mex + 1
-                end
             end
         end
         i = i + 1
     end
     if m == 1
         return picked
-    end
-    if m > 1 && mex == 1
-        return pickedex
     end
     if m == 0
         ssirErrLit("SSA IR: no overload of '")
@@ -1311,6 +1590,337 @@ func ssirCallExpr(e: int) -> int
         ssirEmit(SSIR_UN, r1, args[0], 0, 0, 0, SSIR_F2I, SSIR_T_INT)
         return r1
     end
+    # математические интринсики: float-домен, инлайн-SSE/x87 без libc
+    # (порт cgEmitFloatMathCall); id 1..14 уходит в BCALL SSIR_B_MATH
+    if cgIsMathFloatCall(name) == 1 && cgStrIs(name, "itof") == 0
+        var mId: int = 0
+        if cgStrIs(name, "sqrt") == 1
+            mId = 1
+        else if cgStrIs(name, "abs") == 1
+            mId = 2
+        else if cgStrIs(name, "floor") == 1
+            mId = 3
+        else if cgStrIs(name, "ceil") == 1
+            mId = 4
+        else if cgStrIs(name, "trunc") == 1
+            mId = 5
+        else if cgStrIs(name, "neg") == 1
+            mId = 6
+        else if cgStrIs(name, "sin") == 1
+            mId = 7
+        else if cgStrIs(name, "cos") == 1
+            mId = 8
+        else if cgStrIs(name, "tan") == 1
+            mId = 9
+        else if cgStrIs(name, "atan2") == 1
+            mId = 10
+        else if cgStrIs(name, "min") == 1
+            mId = 11
+        else if cgStrIs(name, "max") == 1
+            mId = 12
+        else if cgStrIs(name, "fmod") == 1
+            mId = 13
+        else if cgStrIs(name, "pow") == 1
+            mId = 14
+        end
+        if mId != 0
+            var mNeed: int = 1
+            if mId >= 10
+                mNeed = 2
+            end
+            if argc != mNeed
+                ssirErrLit("SSA IR: bad math call arity: ")
+                ssirErrAppendStrId(name)
+                return 0
+            end
+            args[0] = ssirCoerce(args[0], argTC[0], SSIR_T_FLOAT)
+            if ssirHasErr() != 0
+                return 0
+            end
+            ssirEmit(SSIR_ARG, 0, 0, args[0], 0, 0, 0, SSIR_T_FLOAT)
+            if mNeed == 2
+                args[1] = ssirCoerce(args[1], argTC[1], SSIR_T_FLOAT)
+                if ssirHasErr() != 0
+                    return 0
+                end
+                ssirEmit(SSIR_ARG, 0, 1, args[1], 0, 0, 0, SSIR_T_FLOAT)
+            end
+            var md: int = ssirNewReg(SSIR_T_FLOAT, SSIR_K_TEMP, 0)
+            if md == 0
+                return 0
+            end
+            ssirEmit(SSIR_BCALL, md, 0, mNeed, 0, mId, SSIR_B_MATH, SSIR_T_FLOAT)
+            return md
+        end
+    end
+    # peek/peek8/16/32/64(addr) — чтение памяти фиксированной ширины
+    var pkW: int = 0
+    if cgStrIs(name, "peek") == 1
+        pkW = 8
+    else if cgStrIs(name, "peek8") == 1
+        pkW = 1
+    else if cgStrIs(name, "peek16") == 1
+        pkW = 2
+    else if cgStrIs(name, "peek32") == 1
+        pkW = 4
+    else if cgStrIs(name, "peek64") == 1
+        pkW = 8
+    end
+    if pkW != 0
+        if argc != 1
+            ssirErrLit("SSA IR: peek expects one argument")
+            return 0
+        end
+        ssirEmit(SSIR_ARG, 0, 0, args[0], 0, 0, 0, argTC[0])
+        var pkd: int = ssirNewReg(SSIR_T_INT, SSIR_K_TEMP, 0)
+        if pkd == 0
+            return 0
+        end
+        ssirEmit(SSIR_BCALL, pkd, 0, 1, 0, pkW, SSIR_B_PEEK, SSIR_T_INT)
+        return pkd
+    end
+    # poke/poke8/16/32/64(addr, value) — запись памяти фиксированной ширины
+    var pkW2: int = 0
+    if cgStrIs(name, "poke") == 1
+        pkW2 = 8
+    else if cgStrIs(name, "poke8") == 1
+        pkW2 = 1
+    else if cgStrIs(name, "poke16") == 1
+        pkW2 = 2
+    else if cgStrIs(name, "poke32") == 1
+        pkW2 = 4
+    else if cgStrIs(name, "poke64") == 1
+        pkW2 = 8
+    end
+    if pkW2 != 0
+        if argc != 2
+            ssirErrLit("SSA IR: poke expects two arguments")
+            return 0
+        end
+        ssirEmit(SSIR_ARG, 0, 0, args[0], 0, 0, 0, argTC[0])
+        ssirEmit(SSIR_ARG, 0, 1, args[1], 0, 0, 0, argTC[1])
+        ssirEmit(SSIR_BCALL, 0, 0, 2, 0, pkW2, SSIR_B_POKE, 0)
+        return 0
+    end
+    # free(ptr) — возврат блока в heap-список (как cgEmitHeapFreeSeq)
+    if cgStrIs(name, "free") == 1
+        if argc != 1
+            ssirErrLit("SSA IR: free expects one argument")
+            return 0
+        end
+        ssirEmit(SSIR_ARG, 0, 0, args[0], 0, 0, 0, argTC[0])
+        var frd: int = ssirNewReg(SSIR_T_INT, SSIR_K_TEMP, 0)
+        if frd == 0
+            return 0
+        end
+        ssirEmit(SSIR_BCALL, frd, 0, 1, 0, 0, SSIR_B_FREE, SSIR_T_INT)
+        return frd
+    end
+    # alloc(len) — mmap-блок; массивы используют тот же BCALL с imm
+    if cgStrIs(name, "alloc") == 1
+        if argc != 1
+            ssirErrLit("SSA IR: alloc expects one argument")
+            return 0
+        end
+        ssirEmit(SSIR_ARG, 0, 0, args[0], 0, 0, 0, argTC[0])
+        var ald: int = ssirNewReg(SSIR_T_PTR, SSIR_K_TEMP, 0)
+        if ald == 0
+            return 0
+        end
+        ssirEmit(SSIR_BCALL, ald, 0, 1, 0, 0, SSIR_B_ALLOC, SSIR_T_PTR)
+        return ald
+    end
+    # динамические массивы []T: arrLen/arrPop/arrFree/arrPush — порт
+    # cgEmitArrLen/ArrPop/ArrFree/ArrPush. Слот переменной хранит указатель
+    # на данные, заголовок [len][cap] лежит по [p-16]/[p-8]; arrPush/arrFree
+    # обновляют слот (dst = сырой регистр переменной либо GADDR+STORE для
+    # глобала), arrLen/arrPop возвращают значение во временный регистр.
+    if cgStrIs(name, "arrLen") == 1 || cgStrIs(name, "arrPop") == 1 || cgStrIs(name, "arrFree") == 1 || cgStrIs(name, "arrPush") == 1
+        var abKind: int = 1
+        if cgStrIs(name, "arrPop") == 1
+            abKind = 2
+        else if cgStrIs(name, "arrPush") == 1
+            abKind = 3
+        else if cgStrIs(name, "arrFree") == 1
+            abKind = 4
+        end
+        var abNeed: int = 1
+        if abKind == 3
+            abNeed = 2
+        end
+        if argc != abNeed
+            ssirErrLit("SSA IR: bad array builtin arity: ")
+            ssirErrAppendStrId(name)
+            return 0
+        end
+        var abNode: int = cgSide(argStart)
+        if cgTag(abNode) != N_IDENT
+            ssirErrLit("SSA IR: array builtin: first argument must be a variable")
+            return 0
+        end
+        var abName: int = cgF(abNode, 0)
+        var abReg: int = ssirVarFind(abName)
+        var abGvi: int = 0 - 1
+        if abReg == 0
+            abGvi = cgVarFind(abName)
+            if abGvi < 0
+                ssirErrLit("SSA IR: array builtin: unknown variable '")
+                ssirErrAppendStrId(abName)
+                ssirErrAppendLit("'")
+                return 0
+            end
+        end
+        # pointee-тип: у []T и ptr<T> слот хранит указатель
+        var abTc: int = ssirTC(cgExprType(abNode))
+        var abElem: int = ssirKind(abTc)
+        if abKind == 2 || abKind == 3
+            # CG понимает только 8-байтовые элементы (float/структуры — нет)
+            if abElem == SSIR_T_FLOAT || abElem == SSIR_T_STRUCT
+                ssirErrLit("SSA IR: array builtin: unsupported element size in '")
+                ssirErrAppendStrId(name)
+                ssirErrAppendLit("'")
+                return 0
+            end
+        end
+        # указатель: для arrPush пересчитываем ПОСЛЕ значения (как CG —
+        # вложенная модификация массива в аргументе-значении успевает)
+        var abPv: int = 0
+        if abKind == 3
+            abPv = ssirExpr(abNode)
+            if ssirHasErr() != 0
+                return 0
+            end
+        else
+            abPv = args[0]
+        end
+        if abKind == 1
+            # arrLen(a) -> int
+            ssirEmit(SSIR_ARG, 0, 0, abPv, 0, 0, 0, abTc)
+            var alr: int = ssirNewReg(SSIR_T_INT, SSIR_K_TEMP, 0)
+            if alr == 0
+                return 0
+            end
+            ssirEmit(SSIR_BCALL, alr, 0, 1, 0, 0, SSIR_B_ARRLEN, SSIR_T_INT)
+            return alr
+        end
+        if abKind == 2
+            # arrPop(a) -> T (пустой массив => exit(1))
+            ssirEmit(SSIR_ARG, 0, 0, abPv, 0, 0, 0, abTc)
+            var apr: int = ssirNewReg(abElem, SSIR_K_TEMP, 0)
+            if apr == 0
+                return 0
+            end
+            ssirEmit(SSIR_BCALL, apr, 0, 1, 0, 0, SSIR_B_ARRPOP, abElem)
+            return apr
+        end
+        # arrFree/arrPush: обновляют слот переменной (dst) и возвращают 0
+        var abDst: int = abReg
+        var abTmp: int = 0
+        if abReg == 0
+            abTmp = ssirNewReg(SSIR_T_PTR, SSIR_K_TEMP, 0)
+            if abTmp == 0
+                return 0
+            end
+            abDst = abTmp
+        end
+        ssirEmit(SSIR_ARG, 0, 0, abPv, 0, 0, 0, abTc)
+        if abKind == 3
+            ssirEmit(SSIR_ARG, 0, 1, args[1], 0, 0, 0, argTC[1])
+            ssirEmit(SSIR_BCALL, abDst, 0, 2, 0, 0, SSIR_B_ARRPUSH, SSIR_T_PTR)
+        else
+            ssirEmit(SSIR_BCALL, abDst, 0, 1, 0, 0, SSIR_B_ARRFREE, SSIR_T_PTR)
+        end
+        if abReg == 0
+            # глобал: записываем обновлённый указатель обратно в слот
+            var abGap: int = ssirNewReg(SSIR_T_PTR, SSIR_K_TEMP, 0)
+            if abGap == 0
+                return 0
+            end
+            ssirEmit(SSIR_GADDR, abGap, abName, 0, 0, 0, 0, SSIR_T_PTR)
+            ssirEmit(SSIR_STORE, 0, abGap, 0, abTmp, 0, 0, SSIR_T_PTR)
+        end
+        var abRes: int = ssirNewReg(SSIR_T_INT, SSIR_K_TEMP, 0)
+        if abRes == 0
+            return 0
+        end
+        ssirEmit(SSIR_CONST, abRes, 0, 0, 0, 0, 0, SSIR_T_INT)
+        return abRes
+    end
+    # http_download(url, file) и однотипные: op кладётся в imm, аргументы
+    # идут в rsi/rdx, вызов общего blob httpdl (см. cg_httpdl_blob.z)
+    var hdOp: int = 0
+    if cgStrIs(name, "http_download") == 1
+        hdOp = 1
+    else if cgStrIs(name, "http_download_ask") == 1
+        hdOp = 2
+    else if cgStrIs(name, "http_download_speed") == 1
+        hdOp = 3
+    end
+    if hdOp != 0
+        if argc != 2
+            ssirErrLit("SSA IR: http_download expects two arguments")
+            return 0
+        end
+        cgHttpDlUsed = 1
+        ssirEmit(SSIR_ARG, 0, 0, args[0], 0, 0, 0, argTC[0])
+        ssirEmit(SSIR_ARG, 0, 1, args[1], 0, 0, 0, argTC[1])
+        var hdd: int = ssirNewReg(SSIR_T_INT, SSIR_K_TEMP, 0)
+        if hdd == 0
+            return 0
+        end
+        ssirEmit(SSIR_BCALL, hdd, 0, 2, 0, hdOp, SSIR_B_HTTPDL, SSIR_T_INT)
+        return hdd
+    end
+    # thread_spawn/join/sleep/id/yield/mutex_*/thread_count/alive —
+    # общий blob zthr (src/cg_zthr_blob.z): op в imm, argc 0..2 аргументов
+    # в rsi/rdx, результат (int) в rax. Тот же контракт, что cgTryZthrCall.
+    var ztOp: int = 0
+    if cgStrIs(name, "thread_spawn") == 1
+        ztOp = 1
+    else if cgStrIs(name, "thread_join") == 1
+        ztOp = 2
+    else if cgStrIs(name, "thread_sleep") == 1
+        ztOp = 3
+    else if cgStrIs(name, "thread_id") == 1
+        ztOp = 4
+    else if cgStrIs(name, "thread_yield") == 1
+        ztOp = 5
+    else if cgStrIs(name, "mutex_lock") == 1
+        ztOp = 6
+    else if cgStrIs(name, "mutex_unlock") == 1
+        ztOp = 7
+    else if cgStrIs(name, "mutex_trylock") == 1
+        ztOp = 8
+    else if cgStrIs(name, "thread_count") == 1
+        ztOp = 9
+    else if cgStrIs(name, "thread_alive") == 1
+        ztOp = 10
+    end
+    if ztOp != 0
+        # argc-валидация: spawn=2, id/yield/count=0, остальные=1
+        var ztNeed: int = 1
+        if ztOp == 1
+            ztNeed = 2
+        else if ztOp == 4 || ztOp == 5 || ztOp == 9
+            ztNeed = 0
+        end
+        if argc != ztNeed
+            ssirErrLit("SSA IR: wrong argc for thread builtin")
+            return 0
+        end
+        cgZthrUsed = 1
+        var zta: int = 0
+        while zta < argc
+            ssirEmit(SSIR_ARG, 0, zta, args[zta], 0, 0, 0, argTC[zta])
+            zta = zta + 1
+        end
+        var ztr: int = ssirNewReg(SSIR_T_INT, SSIR_K_TEMP, 0)
+        if ztr == 0
+            return 0
+        end
+        ssirEmit(SSIR_BCALL, ztr, 0, argc, 0, ztOp, SSIR_B_ZTHR, SSIR_T_INT)
+        return ztr
+    end
     var bc: int = 0
     if argc == 1
         bc = ssirBuiltinCode(name, argTC[0], 0)
@@ -1335,11 +1945,6 @@ func ssirCallExpr(e: int) -> int
         ssirErrAppendStrId(name)
         return 0
     end
-    if argc != ssirFnNParam[fi]
-        ssirErrLit("SSA IR: argument count mismatch in call to ")
-        ssirErrAppendStrId(name)
-        return 0
-    end
     # MVP: int -> float coercion for parameters; everything else must match
     # by value class (bool/int/string/pointer are all 64-bit GP values).
     i = 0
@@ -1350,10 +1955,7 @@ func ssirCallExpr(e: int) -> int
             ssirEmit(SSIR_UN, cv, args[i], 0, 0, 0, SSIR_I2F, SSIR_T_FLOAT)
             args[i] = cv
             argTC[i] = SSIR_T_FLOAT
-        else if pt != SSIR_T_FLOAT && argTC[i] == SSIR_T_FLOAT
-            ssirErrLit("SSA IR: float argument passed to a non-float parameter in call to ")
-            ssirErrAppendStrId(name)
-            return 0
+        # нет проверки: CG тоже пропускает несоответствие классов
         end
         i = i + 1
     end
@@ -1364,6 +1966,33 @@ func ssirCallExpr(e: int) -> int
     end
     var rt: int = ssirFnRet[fi]
     var dst: int = 0
+    if rt == SSIR_T_STRUCT
+        # скрытый sret: callee пишет структуру по указателю из r15.
+        # Выделяем storage-временный, его адрес уходит в ARG с индексом
+        # argc (эмиттер загрузит его в r15), значением вызова становится
+        # сам указатель.
+        var tmpS: int = ssirNewReg(SSIR_T_STRUCT, SSIR_K_STO, 0)
+        if tmpS == 0
+            return 0
+        end
+        var szS2: int = cgStructTypeSize(ssirFnRetW[fi])
+        if szS2 <= 0
+            szS2 = 8
+        end
+        if szS2 % 8 != 0
+            szS2 = szS2 + 8 - (szS2 % 8)
+        end
+        ssirRVSize[tmpS] = szS2
+        ssirEmit(SSIR_CONST, tmpS, 0, 0, 0, 0, 0, SSIR_T_STRUCT)
+        var ptrS: int = ssirNewReg(SSIR_T_PTR, SSIR_K_TEMP, 0)
+        if ptrS == 0
+            return 0
+        end
+        ssirEmit(SSIR_LADDR, ptrS, tmpS, 0, 0, 0, 0, SSIR_T_PTR)
+        ssirEmit(SSIR_ARG, 0, argc, ptrS, 0, 0, 0, SSIR_T_PTR)
+        ssirEmit(SSIR_CALL, 0, 0, argc, 0, 0, fi, rt)
+        return ptrS
+    end
     if rt != SSIR_T_VOID
         dst = ssirNewReg(rt, SSIR_K_TEMP, 0)
     end
@@ -1372,6 +2001,7 @@ func ssirCallExpr(e: int) -> int
 end
 
 func ssirExpr(e: int) -> int
+    ssirTraceN(69, e)
     if e == 0
         return 0
     end
@@ -1393,13 +2023,104 @@ func ssirExpr(e: int) -> int
         return r3
     end
     if t == 3
-        var vr: int = ssirVarFind(cgF(e, 0))
+        var nm: int = cgF(e, 0)
+        var vr: int = ssirVarFind(nm)
         if vr == 0
-            ssirErrLit("SSA IR: unknown variable or global (globals are not supported yet): ")
-            ssirErrAppendStrId(cgF(e, 0))
-            return 0
+            # глобал: регистрирован cgPopulateGlobalVarInfos (тип берём
+            # оттуда; сам cgGoFind к этому моменту ещё может быть пуст)
+            var vi: int = cgVarFind(nm)
+            if vi < 0
+                # Имя пользовательской функции как значение
+                # (thread_spawn(worker, ...)) — адрес метки, как в
+                # cgEmitIdentName: lea r64,[rip+rel32] + cgPushCallFix
+                if cgIsUserFunc(nm) == 1
+                    var fiFr: int = ssirFuncIndex(nm)
+                    if fiFr >= 0
+                        var frD: int = ssirNewReg(SSIR_T_PTR, SSIR_K_TEMP, 0)
+                        if frD == 0
+                            return 0
+                        end
+                        ssirEmit(SSIR_FREF, frD, 0, 0, 0, 0, fiFr, SSIR_T_PTR)
+                        return frD
+                    end
+                end
+                ssirErrLit("SSA IR: unknown variable or global: ")
+                ssirErrAppendStrId(nm)
+                return 0
+            end
+            var gtc: int = ssirTC(cgViType[vi])
+            if ssirTypeOk(gtc) == 0
+                ssirErrLit("SSA IR: unsupported global type: ")
+                ssirErrAppendStrId(nm)
+                return 0
+            end
+            # чтение глобала: GADDR (адрес) + LOAD значения; структурное
+            # значение — указатель на storage, LOAD не нужен; массив —
+            # значение = адрес данных (как у локальных массивов)
+            var gp: int = ssirNewReg(SSIR_T_PTR, SSIR_K_TEMP, 0)
+            if gp == 0
+                return 0
+            end
+            ssirEmit(SSIR_GADDR, gp, nm, 0, 0, 0, 0, SSIR_T_PTR)
+            if cgViArr[vi] > 0
+                return gp
+            end
+            if ssirKind(gtc) == SSIR_T_STRUCT
+                return gp
+            end
+            var g: int = ssirNewReg(gtc, SSIR_K_TEMP, 0)
+            if g == 0
+                return 0
+            end
+            ssirEmit(SSIR_LOAD, g, gp, 0, 0, 0, 0, gtc)
+            return g
+        end
+        if ssirRVKind[vr] == SSIR_K_STO
+            # demoted (address-taken) локал: чтение = LADDR + LOAD
+            if ssirKind(ssirRVType[vr]) == SSIR_T_STRUCT
+                # структурное значение — указатель на storage
+                return ssirDemotedAddr(vr)
+            end
+            var daddr: int = ssirDemotedAddr(vr)
+            if daddr == 0
+                return 0
+            end
+            var dvt: int = ssirNewReg(ssirRVType[vr], SSIR_K_TEMP, 0)
+            if dvt == 0
+                return 0
+            end
+            ssirEmit(SSIR_LOAD, dvt, daddr, 0, 0, 0, 0, ssirRVType[vr])
+            return dvt
         end
         return vr
+    end
+    if t == 6
+        # N_DEREF: (*p). Значение = LOAD из [p + 0]
+        var dp: int = ssirExpr(cgF(e, 0))
+        if ssirHasErr() != 0
+            return 0
+        end
+        var dpTC: int = ssirExprTC(cgF(e, 0))
+        var dvtc: int = 0
+        if dpTC >= 16
+            dvtc = dpTC - 16
+        else
+            dvtc = dpTC
+        end
+        if ssirTypeOk(dvtc) == 0
+            ssirErrLit("SSA IR: unsupported deref pointee type")
+            return 0
+        end
+        if dvtc == SSIR_T_STRUCT
+            # структурное значение: указатель и есть результат
+            return dp
+        end
+        var dval: int = ssirNewReg(dvtc, SSIR_K_TEMP, 0)
+        if dval == 0
+            return 0
+        end
+        ssirEmit(SSIR_LOAD, dval, dp, 0, 0, 0, 0, dvtc)
+        return dval
     end
     if t == 5
         return ssirBinExpr(e)
@@ -1410,13 +2131,80 @@ func ssirExpr(e: int) -> int
     if t == 10
         return ssirCallExpr(e)
     end
+    if t == 7
+        return ssirAddrExpr(e)
+    end
+    if t == 4
+        # чтение члена структуры: адрес цепочки + LOAD значения
+        var addr4: int = ssirMemberExprAddr(e)
+        if ssirHasErr() != 0
+            return 0
+        end
+        var ftc4: int = ssirMemFTc
+        if ssirTypeOk(ftc4) == 0
+            ssirErrLit("SSA IR: bad member field type")
+            return 0
+        end
+        if ssirKind(ftc4) == SSIR_T_STRUCT
+            # структурное значение — указатель на storage поля
+            return addr4
+        end
+        var dv4: int = ssirNewReg(ftc4, SSIR_K_TEMP, 0)
+        if dv4 == 0
+            return 0
+        end
+        ssirEmit(SSIR_LOAD, dv4, addr4, 0, 0, 0, 0, ftc4)
+        return dv4
+    end
     if t == 9
         var arrName: int = azGet(cgF(e, 0), 0)
         var base: int = ssirVarFind(arrName)
         if base == 0
-            ssirErrLit("SSA IR: unknown array variable: ")
-            ssirErrAppendStrId(arrName)
-            return 0
+            # глобальный массив: ALOAD от адреса данных (GADDR); для
+            # динамического []T в слоте лежит указатель — читаем его
+            var viG: int = cgVarFind(arrName)
+            if viG < 0
+                ssirErrLit("SSA IR: unknown array variable: ")
+                ssirErrAppendStrId(arrName)
+                return 0
+            end
+            var tcG: int = ssirTC(cgViType[viG])
+            if cgViArr[viG] == 0 && ssirIsPtr(tcG) == 0
+                ssirErrLit("SSA IR: unknown array variable: ")
+                ssirErrAppendStrId(arrName)
+                return 0
+            end
+            var etcG: int = ssirKind(tcG)
+            if etcG == SSIR_T_STRUCT
+                return ssirArrayElemAddr(e)
+            end
+            var gpG: int = ssirNewReg(SSIR_T_PTR, SSIR_K_TEMP, 0)
+            if gpG == 0
+                return 0
+            end
+            ssirEmit(SSIR_GADDR, gpG, arrName, 0, 0, 0, 0, SSIR_T_PTR)
+            var srcG: int = gpG
+            if cgViArr[viG] < 0 || ssirIsPtr(tcG) == 1
+                srcG = ssirNewReg(SSIR_T_PTR, SSIR_K_TEMP, 0)
+                if srcG == 0
+                    return 0
+                end
+                ssirEmit(SSIR_LOAD, srcG, gpG, 0, 0, 0, 0, SSIR_T_PTR)
+            end
+            var idxG: int = ssirExpr(cgF(e, 1))
+            if ssirHasErr() != 0
+                return 0
+            end
+            var dG: int = ssirNewReg(etcG, SSIR_K_TEMP, 0)
+            if dG == 0
+                return 0
+            end
+            ssirEmit(SSIR_ALOAD, dG, srcG, idxG, 0, 0, 0, etcG)
+            return dG
+        end
+        if ssirArrElem[base] == SSIR_T_STRUCT
+            # структурный элемент: значение = адрес элемента (как ptr)
+            return ssirArrayElemAddr(e)
         end
         var idx: int = ssirExpr(cgF(e, 1))
         if ssirHasErr() != 0
@@ -1429,6 +2217,460 @@ func ssirExpr(e: int) -> int
     end
     ssirErrLit("SSA IR: unsupported expression kind ")
     ssirErrInt(t)
+    return 0
+end
+
+# ===================== member path helpers =====================
+var ssirMemFTc: int = 0
+var ssirMemFTy: int = 0
+
+# адрес базового сырого регистра (LADDR)
+func ssirBaseAddr(raw: int) -> int
+    var dst: int = ssirNewReg(SSIR_T_PTR, SSIR_K_TEMP, 0)
+    if dst == 0
+        return 0
+    end
+    ssirEmit(SSIR_LADDR, dst, raw, 0, 0, 0, 0, SSIR_T_PTR)
+    return dst
+end
+
+# адрес цепочки member (base.f1.f2 -> ...) с учётом смещений полей
+# lstStart/lstLen: поля пути; isSide=1 -> cgSide-список (из N_ASSIGN),
+# isSide=0 -> локальный массив [64]int (из выражения N_MEMBER)
+func ssirMemberAddr(name: int, lstStart: int, lstLen: int, isSide: int) -> int
+    var base: int = ssirVarFind(name)
+    var addr: int = 0
+    if base != 0
+        addr = ssirBaseAddr(base)
+    else
+        # глобал-база: адрес через GADDR
+        if cgVarFind(name) < 0 && cgGoFind(name) < 0
+            ssirErrLit("SSA IR: unknown member base: ")
+            ssirErrAppendStrId(name)
+            return 0
+        end
+        var gp2: int = ssirNewReg(SSIR_T_PTR, SSIR_K_TEMP, 0)
+        if gp2 == 0
+            return 0
+        end
+        ssirEmit(SSIR_GADDR, gp2, name, 0, 0, 0, 0, SSIR_T_PTR)
+        addr = gp2
+    end
+    if addr == 0
+        return 0
+    end
+    var vi: int = cgVarFind(name)
+    if vi < 0
+        ssirErrLit("SSA IR: unknown member base: ")
+        ssirErrAppendStrId(name)
+        return 0
+    end
+    var si: int = cgSlFind(cgTStruct(cgViType[vi]))
+    if si < 0
+        ssirErrLit("SSA IR: unknown struct for member path: ")
+        ssirErrAppendStrId(name)
+        return 0
+    end
+    var k: int = 0
+    while k < lstLen
+        var fname: int = 0
+        if isSide != 0
+            fname = cgSide(lstStart + k)
+        else
+            fname = peek(lstStart + k * 8)
+        end
+        if si < 0
+            ssirErrLit("SSA IR: bad member path")
+            return 0
+        end
+        var fr: int = cgSlField(si, fname)
+        if fr < 0
+            ssirErrLit("SSA IR: unknown field: ")
+            ssirErrAppendStrId(fname)
+            return 0
+        end
+        var off: int = cgSlFOff[fr]
+        if off != 0
+            var co: int = ssirNewReg(SSIR_T_INT, SSIR_K_TEMP, 0)
+            if co == 0
+                return 0
+            end
+            ssirEmit(SSIR_CONST, co, 0, 0, 0, off, 0, SSIR_T_INT)
+            var na: int = ssirNewReg(SSIR_T_INT, SSIR_K_TEMP, 0)
+            if na == 0
+                return 0
+            end
+            ssirEmit(SSIR_BIN, na, addr, co, 0, 0, SSIR_ADD, SSIR_T_INT)
+            addr = na
+        end
+        var ft: int = cgSlFType[fr]
+        if cgTIsPtr(ft) != 0 && k + 1 < lstLen
+            # следующий hop требует указатель поля: addr = *addr
+            var ptc: int = ssirTC(ft) - 16
+            var elt: int = ssirNewReg(ptc, SSIR_K_TEMP, 0)
+            if elt == 0
+                return 0
+            end
+            ssirEmit(SSIR_LOAD, elt, addr, 0, 0, 0, 0, ptc)
+            addr = elt
+        end
+        if k + 1 < lstLen
+            var curS: int = cgTStruct(ft)
+            if curS == 0
+                ssirErrLit("SSA IR: bad member path")
+                return 0
+            end
+            si = cgSlFind(curS)
+        end
+        if k + 1 == lstLen
+            ssirMemFTc = ssirTC(ft)
+        end
+        k = k + 1
+    end
+    return addr
+end
+
+# адрес элемента массива (N_ARRAYACC): данные + idx*размер_элемента.
+# Для структурных элементов ALOAD не подходит (нужен адрес, а не первое
+# слово) — отдельный адресный путь.
+func ssirArrayElemAddr(e: int) -> int
+    var arrName: int = azGet(cgF(e, 0), 0)
+    var base: int = ssirVarFind(arrName)
+    var srcE: int = base
+    var elemK: int = 0
+    var tpE: int = 0
+    if base == 0
+        # глобальный массив: адрес данных через GADDR
+        var viG: int = cgVarFind(arrName)
+        if viG < 0 || cgViArr[viG] <= 0
+            ssirErrLit("SSA IR: unknown array variable: ")
+            ssirErrAppendStrId(arrName)
+            return 0
+        end
+        tpE = cgViType[viG]
+        elemK = ssirKind(ssirTC(tpE))
+        var gpE: int = ssirNewReg(SSIR_T_PTR, SSIR_K_TEMP, 0)
+        if gpE == 0
+            return 0
+        end
+        ssirEmit(SSIR_GADDR, gpE, arrName, 0, 0, 0, 0, SSIR_T_PTR)
+        srcE = gpE
+    else
+        elemK = ssirArrElem[base]
+    end
+    var idx: int = ssirExpr(cgF(e, 1))
+    if ssirHasErr() != 0
+        return 0
+    end
+    var esz: int = ssirArrElemSize(elemK)
+    if elemK == SSIR_T_STRUCT
+        var szE: int = tpE
+        if szE == 0
+            var viE: int = cgVarFind(arrName)
+            if viE >= 0
+                szE = cgViType[viE]
+            end
+        end
+        if szE != 0
+            esz = cgStructTypeSize(szE)
+            if esz <= 0
+                esz = 8
+            end
+        end
+    end
+    var coE: int = ssirNewReg(SSIR_T_INT, SSIR_K_TEMP, 0)
+    if coE == 0
+        return 0
+    end
+    ssirEmit(SSIR_CONST, coE, 0, 0, 0, esz, 0, SSIR_T_INT)
+    var mulE: int = ssirNewReg(SSIR_T_PTR, SSIR_K_TEMP, 0)
+    if mulE == 0
+        return 0
+    end
+    ssirEmit(SSIR_MUL, mulE, idx, coE, 0, 0, 0, SSIR_T_PTR)
+    var adE: int = ssirNewReg(SSIR_T_PTR, SSIR_K_TEMP, 0)
+    if adE == 0
+        return 0
+    end
+    ssirEmit(SSIR_ADD, adE, srcE, mulE, 0, 0, 0, SSIR_T_PTR)
+    return adE
+end
+
+# адрес члена в выражении N_MEMBER: рекурсивно строит адрес базы (левое
+# подвыражение) и добавляет смещение последнего поля. ssirMemFTc/FTy —
+# тип последнего поля на пути (для родительского уровня и для LOAD).
+func ssirMemberExprAddr(e: int) -> int
+    var left: int = cgF(e, 0)
+    var fname: int = cgF(e, 1)
+    var lt: int = cgTag(left)
+    var addr: int = 0
+    var si: int = 0 - 1
+    if lt == 4
+        addr = ssirMemberExprAddr(left)
+        if addr == 0
+            return 0
+        end
+        var ftL: int = ssirMemFTy
+        if cgTIsPtr(ftL) != 0
+            # поле-указатель: следующий hop — через LOAD значения
+            var ptL: int = ssirTC(ftL) - 16
+            var elL: int = ssirNewReg(ptL, SSIR_K_TEMP, 0)
+            if elL == 0
+                return 0
+            end
+            ssirEmit(SSIR_LOAD, elL, addr, 0, 0, 0, 0, ptL)
+            addr = elL
+        end
+        si = cgSlFind(cgTStruct(ftL))
+    else if lt == 3
+        var nm: int = cgF(left, 0)
+        var base: int = ssirVarFind(nm)
+        var vt: int = 0
+        var vi: int = cgVarFind(nm)
+        if vi >= 0
+            vt = cgViType[vi]
+        end
+        if base != 0
+            if ssirArrLen[base] != 0
+                # массив: значение слота — указатель на данные
+                addr = base
+            else if vt != 0 && cgTIsPtr(vt) != 0 && cgTk(vt) == TK_STRUCT
+                # корень-указатель на структуру: адрес = значение переменной
+                var ptR: int = ssirTC(vt) - 16
+                var ldR: int = ssirNewReg(ptR, SSIR_K_TEMP, 0)
+                if ldR == 0
+                    return 0
+                end
+                ssirEmit(SSIR_LOAD, ldR, base, 0, 0, 0, 0, ptR)
+                addr = ldR
+            else
+                addr = ssirBaseAddr(base)
+            end
+        else
+            if cgVarFind(nm) < 0 && cgGoFind(nm) < 0
+                ssirErrLit("SSA IR: unknown member base: ")
+                ssirErrAppendStrId(nm)
+                return 0
+            end
+            var gp: int = ssirNewReg(SSIR_T_PTR, SSIR_K_TEMP, 0)
+            if gp == 0
+                return 0
+            end
+            ssirEmit(SSIR_GADDR, gp, nm, 0, 0, 0, 0, SSIR_T_PTR)
+            if vt != 0 && cgTIsPtr(vt) != 0 && cgTk(vt) == TK_STRUCT
+                var ptG: int = ssirTC(vt) - 16
+                var ldG: int = ssirNewReg(ptG, SSIR_K_TEMP, 0)
+                if ldG == 0
+                    return 0
+                end
+                ssirEmit(SSIR_LOAD, ldG, gp, 0, 0, 0, 0, ptG)
+                addr = ldG
+            else
+                addr = gp
+            end
+        end
+        if vi < 0
+            ssirErrLit("SSA IR: unknown member base: ")
+            ssirErrAppendStrId(nm)
+            return 0
+        end
+        si = cgSlFind(cgTStruct(vt))
+    else if lt == 6
+        # (*ptr).field: адрес = значение указателя
+        var ptrE: int = cgF(left, 0)
+        addr = ssirExpr(ptrE)
+        if ssirHasErr() != 0
+            return 0
+        end
+        si = cgSlFind(cgTStruct(cgExprType(ptrE)))
+    else if lt == 9
+        addr = ssirArrayElemAddr(left)
+        if addr == 0
+            return 0
+        end
+        var viA: int = cgVarFind(azGet(cgF(left, 0), 0))
+        if viA < 0
+            ssirErrLit("SSA IR: unknown array variable")
+            return 0
+        end
+        si = cgSlFind(cgTStruct(cgViType[viA]))
+    else if lt == 10
+        # базовый вызов, возвращающий структуру: значение вызова —
+        # указатель на storage структуры
+        var ctc: int = cgExprType(left)
+        addr = ssirExpr(left)
+        if ssirHasErr() != 0
+            return 0
+        end
+        if ctc != 0
+            si = cgSlFind(cgTStruct(ctc))
+        end
+    else
+        ssirErrLit("SSA IR: unsupported member base expression, left tag ")
+        ssirErrInt(lt)
+        ssirErrAppendLit(" left id ")
+        ssirErrInt(left)
+        ssirErrAppendLit(" e id ")
+        ssirErrInt(e)
+        return 0
+    end
+    if addr == 0
+        return 0
+    end
+    if si < 0
+        ssirErrLit("SSA IR: unknown struct for member path")
+        return 0
+    end
+    var fr: int = cgSlField(si, fname)
+    if fr < 0
+        ssirErrLit("SSA IR: unknown field: ")
+        ssirErrAppendStrId(fname)
+        return 0
+    end
+    var off: int = cgSlFOff[fr]
+    if off != 0
+        var co: int = ssirNewReg(SSIR_T_INT, SSIR_K_TEMP, 0)
+        if co == 0
+            return 0
+        end
+        ssirEmit(SSIR_CONST, co, 0, 0, 0, off, 0, SSIR_T_INT)
+        var na: int = ssirNewReg(SSIR_T_PTR, SSIR_K_TEMP, 0)
+        if na == 0
+            return 0
+        end
+        ssirEmit(SSIR_BIN, na, addr, co, 0, 0, SSIR_ADD, SSIR_T_PTR)
+        addr = na
+    end
+    ssirMemFTy = cgSlFType[fr]
+    ssirMemFTc = ssirTC(ssirMemFTy)
+    return addr
+end
+
+# base.f1.f2 = v : адрес цели + STORE значения в поле
+func ssirMemberAssign(name: int, lstStart: int, lstLen: int, valNode: int) -> int
+    var v: int = ssirExpr(valNode)
+    if ssirHasErr() != 0
+        return 1
+    end
+    if lstLen <= 0
+        ssirErrLit("SSA IR: bad member assignment path")
+        return 1
+    end
+    var addr: int = ssirMemberAddr(name, lstStart, lstLen, 1)
+    if addr == 0
+        return 1
+    end
+    var ftc: int = ssirMemFTc
+    if ssirTypeOk(ftc) == 0
+        ssirErrLit("SSA IR: bad member field type")
+        return 1
+    end
+    if ftc == SSIR_T_STRUCT
+        # структурное поле: vv — указатель-источник, копия байтов поля
+        var vwF: int = cgExprType(valNode)
+        var szF: int = cgStructTypeSize(vwF)
+        if szF <= 0
+            ssirErrLit("SSA IR: bad struct size in member store")
+            return 1
+        end
+        if szF % 8 != 0
+            szF = szF + 8 - (szF % 8)
+        end
+        ssirEmit(SSIR_STORE, 0, addr, 0, v, 0, szF, ftc)
+        return 0
+    end
+    if ftc != ssirExprTC(valNode)
+        v = ssirCoerce(v, ssirExprTC(valNode), ftc)
+    end
+    ssirEmit(SSIR_STORE, 0, addr, 0, v, 0, 0, ftc)
+    return 0
+end
+
+# адрес выражения (для &expr и PTRASSIGN-фолбэка): идент -> LADDR/GADDR,
+# член -> ssirMemberExprAddr, элемент массива -> ssirArrayElemAddr,
+# разыменование -> значение указателя
+func ssirAddrExpr(e: int) -> int
+    if e == 0
+        ssirErrLit("SSA IR: address-of empty expression")
+        return 0
+    end
+    var t: int = cgTag(e)
+    if t == 7
+        if cgF(e, 1) == 0
+            var anm: int = cgF(e, 0)
+            if cgNameDeclCount(anm) > 1
+                ssirErrLit("SSA IR: ambiguous reference to overloaded function '")
+                ssirErrAppendStrId(anm)
+                ssirErrAppendLit("'")
+                return 0
+            end
+            # &имя: локаль -> LADDR, глобал -> GADDR
+            var areg: int = ssirVarFind(anm)
+            if areg != 0
+                if ssirArrLen[areg] != 0
+                    # &массива — указатель на его данные (значение слота),
+                    # а не адрес слота с указателем
+                    return areg
+                end
+                var dst: int = ssirNewReg(SSIR_T_PTR, SSIR_K_VAR, anm)
+                if dst == 0
+                    return 0
+                end
+                ssirEmit(SSIR_LADDR, dst, areg, 0, 0, 0, 0, SSIR_T_PTR)
+                return dst
+            end
+            if cgVarFind(anm) < 0 && cgGoFind(anm) < 0
+                ssirErrLit("SSA IR: unknown variable or global: ")
+                ssirErrAppendStrId(anm)
+                return 0
+            end
+            var gdst: int = ssirNewReg(SSIR_T_PTR, SSIR_K_VAR, anm)
+            if gdst == 0
+                return 0
+            end
+            ssirEmit(SSIR_GADDR, gdst, anm, 0, 0, 0, 0, SSIR_T_PTR)
+            return gdst
+        end
+        return ssirAddrExpr(cgF(e, 1))
+    end
+    if t == 3
+        var nm2: int = cgF(e, 0)
+        var areg2: int = ssirVarFind(nm2)
+        if areg2 != 0
+            if ssirArrLen[areg2] != 0
+                return areg2
+            end
+            var dst2: int = ssirNewReg(SSIR_T_PTR, SSIR_K_VAR, nm2)
+            if dst2 == 0
+                return 0
+            end
+            ssirEmit(SSIR_LADDR, dst2, areg2, 0, 0, 0, 0, SSIR_T_PTR)
+            return dst2
+        end
+        var vi2: int = cgVarFind(nm2)
+        if vi2 < 0 && cgGoFind(nm2) < 0
+            ssirErrLit("SSA IR: unknown variable or global: ")
+            ssirErrAppendStrId(nm2)
+            return 0
+        end
+        var gdst2: int = ssirNewReg(SSIR_T_PTR, SSIR_K_VAR, nm2)
+        if gdst2 == 0
+            return 0
+        end
+        ssirEmit(SSIR_GADDR, gdst2, nm2, 0, 0, 0, 0, SSIR_T_PTR)
+        return gdst2
+    end
+    if t == 4
+        return ssirMemberExprAddr(e)
+    end
+    if t == 9
+        return ssirArrayElemAddr(e)
+    end
+    if t == 6
+        # &*p — сам указатель p
+        return ssirExpr(cgF(e, 0))
+    end
+    ssirErrLit("SSA IR: address-of expressions are not supported yet")
     return 0
 end
 
@@ -1511,6 +2753,7 @@ func ssirTryCallHandler(hFid: int) -> int
 end
 
 func ssirStmt(s: int) -> int
+    ssirTraceN(83, s)
     if ssirHasErr() != 0
         return 1
     end
@@ -1526,9 +2769,11 @@ func ssirStmt(s: int) -> int
             ssirErrAppendStrId(name)
             return 1
         end
-        if ssirArrLen[reg] != 0
-            # Указатель массива уже определён BCALL alloc в ssirDeclareLocal.
-            # MOV нуля ниже затирал бы его SSA-значение (база становилась 0).
+        if ssirArrLen[reg] > 0
+            # Указатель статического массива уже определён BCALL alloc в
+            # ssirDeclareLocal; повторный инициализатор навредил бы ему.
+            # Динамический массив (arrLen < 0) ещё имеет значение NULL —
+            # инициализатор уместен (alias от другого массива).
             if cgF(s, 7) != 0
                 ssirErrLit("SSA IR: array initializers are not supported yet: ")
                 ssirErrAppendStrId(name)
@@ -1553,11 +2798,77 @@ func ssirStmt(s: int) -> int
     end
     if st == 15
         var name2: int = cgF(s, 0)
+        if cgF(s, 1) != 0
+            # member assignment: base.f1.f2 = v (база — локал или глобал)
+            return ssirMemberAssign(cgF(s, 0), cgF(s, 1), cgF(s, 2), cgF(s, 4))
+        end
         var reg2: int = ssirVarFind(name2)
         if reg2 == 0
-            ssirErrLit("SSA IR: unknown assignment target: ")
-            ssirErrAppendStrId(name2)
-            return 1
+            # глобал: GADDR + STORE значения (или ASTORE для массива)
+            var gvi2: int = cgVarFind(name2)
+            if gvi2 < 0
+                ssirErrLit("SSA IR: unknown assignment target: ")
+                ssirErrAppendStrId(name2)
+                return 1
+            end
+            var gtc2: int = ssirTC(cgViType[gvi2])
+            if cgF(s, 3) != 0 && cgViArr[gvi2] == 0 && ssirIsPtr(gtc2) == 0
+                ssirErrLit("SSA IR: unknown array variable: ")
+                ssirErrAppendStrId(name2)
+                return 1
+            end
+            if cgF(s, 3) != 0
+                # a[i] = v: для динамического []T в слоте лежит указатель —
+                # GADDR + LOAD, затем ASTORE по указателю данных
+                var etc2: int = ssirKind(gtc2)
+                var gaidx: int = ssirExpr(cgF(s, 3))
+                if ssirHasErr() != 0
+                    return 1
+                end
+                var gav: int = ssirExpr(cgF(s, 4))
+                if ssirHasErr() != 0
+                    return 1
+                end
+                gav = ssirCoerce(gav, ssirExprTC(cgF(s, 4)), etc2)
+                var gbp: int = ssirNewReg(SSIR_T_PTR, SSIR_K_TEMP, 0)
+                if gbp == 0
+                    return 1
+                end
+                ssirEmit(SSIR_GADDR, gbp, name2, 0, 0, 0, 0, SSIR_T_PTR)
+                var gsrc: int = gbp
+                if cgViArr[gvi2] < 0 || ssirIsPtr(gtc2) == 1
+                    gsrc = ssirNewReg(SSIR_T_PTR, SSIR_K_TEMP, 0)
+                    if gsrc == 0
+                        return 1
+                    end
+                    ssirEmit(SSIR_LOAD, gsrc, gbp, 0, 0, 0, 0, SSIR_T_PTR)
+                end
+                ssirEmit(SSIR_ASTORE, 0, gsrc, gaidx, gav, 0, 0, etc2)
+                return 0
+            end
+            var gv2: int = ssirExpr(cgF(s, 4))
+            if ssirHasErr() != 0
+                return 1
+            end
+            gv2 = ssirCoerce(gv2, ssirExprTC(cgF(s, 4)), gtc2)
+            var gap: int = ssirNewReg(SSIR_T_PTR, SSIR_K_TEMP, 0)
+            if gap == 0
+                return 1
+            end
+            ssirEmit(SSIR_GADDR, gap, name2, 0, 0, 0, 0, SSIR_T_PTR)
+            if gtc2 == SSIR_T_STRUCT
+                var gsz: int = cgStructTypeSize(cgViType[gvi2])
+                if gsz <= 0
+                    gsz = 8
+                end
+                if gsz % 8 != 0
+                    gsz = gsz + 8 - (gsz % 8)
+                end
+                ssirEmit(SSIR_STORE, 0, gap, 0, gv2, 0, gsz, gtc2)
+            else
+                ssirEmit(SSIR_STORE, 0, gap, 0, gv2, 0, 0, gtc2)
+            end
+            return 0
         end
         if ssirArrLen[reg2] != 0
             # a[i] = v — SSIR_ASTORE (простые локалы, чтобы осталось место аллокатору)
@@ -1575,8 +2886,27 @@ func ssirStmt(s: int) -> int
             ssirEmit(SSIR_ASTORE, 0, reg2, aidx, av2, 0, 0, elem)
             return 0
         end
-        if cgF(s, 1) != 0 || cgF(s, 3) != 0
-            ssirErrLit("SSA IR: member/array assignments are not supported yet")
+        if cgF(s, 3) != 0
+            # p[i] = v через указатель (ptr<T>/[]T-параметр): stride от
+            # pointee-типа, как в CG. float/структуры не поддерживаем —
+            # ALOAD/ASTORE работают словами.
+            if ssirIsPtr(ssirRVType[reg2]) == 1
+                var etcP: int = ssirKind(ssirRVType[reg2])
+                if etcP != SSIR_T_FLOAT && etcP != SSIR_T_STRUCT && ssirTypeOk(etcP) != 0
+                    var pidx: int = ssirExpr(cgF(s, 3))
+                    if ssirHasErr() != 0
+                        return 1
+                    end
+                    var pvv: int = ssirExpr(cgF(s, 4))
+                    if ssirHasErr() != 0
+                        return 1
+                    end
+                    pvv = ssirCoerce(pvv, ssirExprTC(cgF(s, 4)), etcP)
+                    ssirEmit(SSIR_ASTORE, 0, reg2, pidx, pvv, 0, 0, etcP)
+                    return 0
+                end
+            end
+            ssirErrLit("SSA IR: array assignments are not supported here")
             return 1
         end
         var v2: int = ssirExpr(cgF(s, 4))
@@ -1784,13 +3114,137 @@ func ssirStmt(s: int) -> int
         end
         return 0
     end
+    if st == 16
+        # *ptr = value
+        var pE: int = cgF(s, 0)
+        var ptc: int = ssirExprTC(pE)
+        if ptc < 16
+            ssirErrLit("SSA IR: dereference assignment needs a pointer")
+            return 1
+        end
+        var pv: int = ssirExpr(pE)
+        if ssirHasErr() != 0
+            return 1
+        end
+        var tt: int = ptc - 16
+        var vE: int = cgF(s, 1)
+        var vv: int = ssirExpr(vE)
+        if ssirHasErr() != 0
+            return 1
+        end
+        if tt == SSIR_T_STRUCT
+            # структурное значение: vv — указатель-источник; размер поля B/id
+            var vw: int = cgExprType(vE)
+            var szP: int = cgStructTypeSize(vw)
+            if szP <= 0
+                ssirErrLit("SSA IR: bad struct size in pointer store")
+                return 1
+            end
+            if szP % 8 != 0
+                szP = szP + 8 - (szP % 8)
+            end
+            ssirEmit(SSIR_STORE, 0, pv, 0, vv, 0, szP, SSIR_T_STRUCT)
+            return 0
+        end
+        vv = ssirCoerce(vv, ssirExprTC(vE), tt)
+        if ssirHasErr() != 0
+            return 1
+        end
+        ssirEmit(SSIR_STORE, 0, pv, 0, vv, 0, 0, tt)
+        return 0
+    end
     if st == 20
-        ssirErrLit("SSA IR: switch is not supported yet")
-        return 1
+        # switch: f0=cond, f1/f2 = список троек [ccond(0=default),
+        # bodyStart, bodyLen]; dispatch — цепочка cmp/brz, без fallthrough
+        # (каждое тело уходит в end), break -> end
+        var condE: int = cgF(s, 0)
+        var condV: int = ssirExpr(condE)
+        if ssirHasErr() != 0
+            return 1
+        end
+        var condT: int = ssirExprTC(condE)
+        var swS: int = cgF(s, 1)
+        var swL: int = cgF(s, 2)
+        var fiS: int = ssirCurFn
+        var endS: int = ssirAllocBlock(fiS)
+        var bodS: [256]int
+        var nC: int = 0
+        var swI: int = 0
+        while swI + 2 < swL
+            if nC >= 256
+                ssirErrLit("SSA IR: too many switch cases")
+                return 1
+            end
+            bodS[nC] = ssirAllocBlock(fiS)
+            nC = nC + 1
+            swI = swI + 3
+        end
+        # dispatch
+        var dispDone: int = 0
+        var ci: int = 0
+        swI = 0
+        while swI + 2 < swL
+            var ccE: int = cgSide(swS + swI)
+            if ccE == 0
+                # default: в CG — безусловный переход на своё место в цепочке
+                ssirTermBr(bodS[ci])
+                dispDone = 1
+                swI = swL
+            else
+                var cv: int = ssirExpr(ccE)
+                if ssirHasErr() != 0
+                    return 1
+                end
+                cv = ssirCoerce(cv, ssirExprTC(ccE), condT)
+                var eq: int = ssirNewReg(SSIR_T_BOOL, SSIR_K_TEMP, 0)
+                ssirEmit(SSIR_CMP, eq, condV, cv, 0, 0, SSIR_EQ, SSIR_T_BOOL)
+                if swI + 3 + 2 < swL
+                    var nextT: int = ssirAllocBlock(fiS)
+                    ssirTermBrZ(eq, nextT, bodS[ci])
+                    ssirCurBlk = nextT
+                else
+                    ssirTermBrZ(eq, endS, bodS[ci])
+                    dispDone = 1
+                end
+                ci = ci + 1
+            end
+            swI = swI + 3
+        end
+        if dispDone == 0
+            ssirTermBr(endS)
+        end
+        # тела (включая default-тройку)
+        if ssirBreakN < 256
+            ssirBreakStack[ssirBreakN] = endS
+            ssirBreakN = ssirBreakN + 1
+        end
+        var bodyI: int = 0
+        swI = 0
+        while swI + 2 < swL
+            ssirCurBlk = bodS[bodyI]
+            if ssirStmtBlock(cgSide(swS + swI + 1), cgSide(swS + swI + 2)) != 0
+                return 1
+            end
+            if ssirCurBlk != 0 && ssirBTerm[ssirCurBlk] == 0
+                ssirTermBr(endS)
+            end
+            bodyI = bodyI + 1
+            swI = swI + 3
+        end
+        if ssirBreakN > 0
+            ssirBreakN = ssirBreakN - 1
+        end
+        ssirCurBlk = endS
+        return 0
     end
     if st == 23
-        ssirErrLit("SSA IR: inline asm is not supported yet")
-        return 1
+        # inline asm: одна SSIR_ASM-инструкция с id = узла N_ASM; эмиттер
+        # раскодирует side-список [mn, op1, op2, op3] через cgEmitAsmInstr
+        if ssirCurFn >= 0
+            ssirFnIsAsm[ssirCurFn] = 1
+        end
+        ssirEmit(SSIR_ASM, 0, 0, 0, 0, 0, s, 0)
+        return 0
     end
     if st == 26
         # throw(<expr>): значение ошибки кладём в переменную обработчика
@@ -1868,6 +3322,81 @@ func ssirStmt(s: int) -> int
 end
 
 # ===================== lowering a function =====================
+
+# обход тела в поисках N_ASM (23): рекурсия по вложенным блокам
+func ssirBodyHasAsm(start: int, len: int) -> int
+    var i: int = 0
+    while i < len
+        var sid: int = cgSide(start + i)
+        if sid != 0
+            if ssirStmtHasAsm(sid) != 0
+                return 1
+            end
+        end
+        i = i + 1
+    end
+    return 0
+end
+
+func ssirStmtHasAsm(s: int) -> int
+    var t: int = cgTag(s)
+    if t == 23
+        return 1
+    end
+    if t == 17
+        if ssirBodyHasAsm(cgF(s, 1), cgF(s, 2)) != 0
+            return 1
+        end
+        if ssirBodyHasAsm(cgF(s, 3), cgF(s, 4)) != 0
+            return 1
+        end
+        return 0
+    end
+    if t == 18 || t == 25
+        return ssirBodyHasAsm(cgF(s, 1), cgF(s, 2))
+    end
+    if t == 19
+        return ssirBodyHasAsm(cgF(s, 0), cgF(s, 1))
+    end
+    if t == 24
+        return ssirBodyHasAsm(cgF(s, 4), cgF(s, 5))
+    end
+    if t == 20
+        var cs: int = cgF(s, 1)
+        var cl: int = cgF(s, 2)
+        var k: int = 0
+        while k + 2 < cl
+            if ssirBodyHasAsm(cgSide(cs + k + 1), cgSide(cs + k + 2)) != 0
+                return 1
+            end
+            k = k + 3
+        end
+        return 0
+    end
+    return 0
+end
+
+# объявление одного параметра k + PARAM-операнд (id = k = ABI-регистр)
+func ssirLowerParam(fi: int, ps: int, k: int) -> int
+    var w: int = ps + k * 7
+    var pname: int = cgSide(w)
+    var tp: int = cgSideBase + (w + 1) * 4
+    var reg: int = ssirDeclareLocal(pname, tp, 0, SSIR_K_PARAM)
+    if reg == 0
+        return 1
+    end
+    if ssirParamRegN >= 16384
+        ssirErrLit("SSA IR: too many function parameters")
+        return 1
+    end
+    # индекс строго по номеру параметра: при обратном порядке объявления
+    # (asm-функции) порядок заполнения массива не совпадает с k
+    ssirFnParamReg[ssirFnParam0[fi] + k] = reg
+    ssirParamRegN = ssirParamRegN + 1
+    ssirEmit(SSIR_PARAM, reg, 0, 0, 0, 0, k, ssirRVType[reg])
+    return 0
+end
+
 func ssirLowerFunc(fi: int) -> int
     var fid: int = ssirFnFid[fi]
     ssirCurFn = fi
@@ -1876,6 +3405,12 @@ func ssirLowerFunc(fi: int) -> int
     ssirContN = 0
     ssirTryN = 0
     cgVarClear()
+    cgPopulateGlobalVarInfos()
+    ssirPrePassDemoted(cgF(fid, 9), cgF(fid, 10))
+    # функция с asm-блоком: параметры объявляются в обратном порядке
+    # (раскладка CG), storage запрещён — узнаём ДО объявления параметров
+    ssirFnIsAsm[fi] = ssirBodyHasAsm(cgF(fid, 9), cgF(fid, 10))
+    ssirFnRetW[fi] = cgFAddr(fid, 3)
     ssirFnVar0[fi] = ssirVVarN
     ssirFnParam0[fi] = ssirParamRegN
     var ret: int = ssirTC(cgFAddr(fid, 3))
@@ -1896,22 +3431,23 @@ func ssirLowerFunc(fi: int) -> int
     end
     ssirFnNParam[fi] = pn
     var k: int = 0
-    while k < pn
-        var w: int = ps + k * 7
-        var pname: int = cgSide(w)
-        var tp: int = cgSideBase + (w + 1) * 4
-        var reg: int = ssirDeclareLocal(pname, tp, 0, SSIR_K_PARAM)
-        if reg == 0
-            return 1
+    if ssirFnIsAsm[fi] != 0
+        # asm-функция: объявление параметров с конца, чтобы value-слоты
+        # легли в раскладку CG [rbp-8*(N-i)] (см. sys6 в src/zio.z)
+        k = pn
+        while k > 0
+            k = k - 1
+            if ssirLowerParam(fi, ps, k) != 0
+                return 1
+            end
         end
-        if ssirParamRegN >= 16384
-            ssirErrLit("SSA IR: too many function parameters")
-            return 1
+    else
+        while k < pn
+            if ssirLowerParam(fi, ps, k) != 0
+                return 1
+            end
+            k = k + 1
         end
-        ssirFnParamReg[ssirParamRegN] = reg
-        ssirParamRegN = ssirParamRegN + 1
-        ssirEmit(SSIR_PARAM, reg, 0, 0, 0, 0, k, ssirRVType[reg])
-        k = k + 1
     end
     # locals (declared anywhere in the body)
     if ssirCollectLocals(cgF(fid, 9), cgF(fid, 10)) != 0
@@ -1997,10 +3533,10 @@ func ssirUse(raw: int) -> int
 end
 
 # scratch for RPO order (per function)
-var ssirFnRpoTmp: [16384]int
-var ssirRpoStack: [16384]int
-var ssirRpoIter: [16384]int
-var ssirRpoPost: [16384]int
+var ssirFnRpoTmp: [1048576]int
+var ssirRpoStack: [1048576]int
+var ssirRpoIter: [1048576]int
+var ssirRpoPost: [1048576]int
 
 func ssirRpo(fi: int) -> int
     # iterative DFS: postorder, then reverse
@@ -2261,6 +3797,11 @@ func ssirRenameBlock(b: int) -> int
         var val: int = ssirNewVal(ssirRVType[raw], ssirRVName[raw])
         ssirPhiDst[p] = val
         ssirPushVar(raw, val)
+        if ssirRVKind[raw] == SSIR_K_STO
+            ssirVSto[val] = 1
+            ssirVStoSize[val] = ssirRVSize[raw]
+            ssirVStoRaw[val] = raw
+        end
         p = ssirPhiNext[p]
     end
     # instructions
@@ -2289,6 +3830,15 @@ func ssirRenameBlock(b: int) -> int
             ssirA[i] = ssirResolveUse(ssirA[i])
             ssirB[i] = ssirResolveUse(ssirB[i])
             ssirC[i] = ssirResolveUse(ssirC[i])
+        else if op == SSIR_LOAD
+            # база — указатель; смещение (B) — константа, не трогаем
+            ssirA[i] = ssirResolveUse(ssirA[i])
+        else if op == SSIR_STORE
+            ssirA[i] = ssirResolveUse(ssirA[i])
+            ssirC[i] = ssirResolveUse(ssirC[i])
+        else if op == SSIR_LADDR
+            # операнд — сырой регистр, разрешаем в текущее SSA-значение
+            ssirA[i] = ssirResolveUse(ssirA[i])
         else if op == SSIR_BRZ
             ssirA[i] = ssirResolveUse(ssirA[i])
         else if op == SSIR_RET
@@ -2301,6 +3851,13 @@ func ssirRenameBlock(b: int) -> int
                 ssirRVCur[dstRaw] = nv
             else
                 ssirPushVar(dstRaw, nv)
+            end
+            if ssirRVKind[dstRaw] == SSIR_K_STO
+                # определение storage-значения: пишет байты слота своего
+                # СЫРОГО регистра (все определения одного региса = один слот)
+                ssirVSto[nv] = 1
+                ssirVStoSize[nv] = ssirRVSize[dstRaw]
+                ssirVStoRaw[nv] = dstRaw
             end
             ssirDst[i] = nv
         end
@@ -2371,15 +3928,19 @@ func ssirSsaFunc(fi: int) -> int
         end
         i = i + 1
     end
+    eprintln("PH-DOM")
     if ssirComputeDom(fi) != 0
         return 1
     end
+    eprintln("PH-DF")
     if ssirComputeDf(fi) != 0
         return 1
     end
+    eprintln("PH-PHI")
     if ssirInsertPhis(fi) != 0
         return 1
     end
+    eprintln("PH-DOMTREE")
     # dom tree children
     i = 0
     while i < bn
@@ -2404,9 +3965,11 @@ func ssirSsaFunc(fi: int) -> int
         ssirVarTop[ssirVVarRaw[v0 + i]] = 0
         i = i + 1
     end
+    eprintln("PH-RENAME")
     if ssirRenameBlock(ssirFnEntry[fi]) != 0
         return 1
     end
+    eprintln("PH-RENAMED")
     ssirFnValN[fi] = ssirVN - ssirFnVal0[fi]
     ssirFnPhiN[fi] = ssirPhiN - ssirFnPhi0[fi]
     return 0
@@ -2420,6 +3983,21 @@ func ssirReset()
         ssirArrLen[ai] = 0
         ssirArrElem[ai] = 0
         ai = ai + 1
+    end
+    # снимаем флаги storage со значений/сырых регистров прошлой сборки
+    var ov: int = ssirVN
+    var orv: int = ssirRVN
+    var vi: int = 1
+    while vi <= ov
+        ssirVSto[vi] = 0
+        ssirVStoSize[vi] = 0
+        ssirVStoRaw[vi] = 0
+        vi = vi + 1
+    end
+    var ri: int = 1
+    while ri <= orv
+        ssirRVSize[ri] = 0
+        ri = ri + 1
     end
     ssirIN = 0
     ssirBN = 0
@@ -2437,14 +4015,172 @@ func ssirReset()
     ssirContN = 0
 end
 
+var ssirTraceBuf: [4096]int
+var ssirTrCnt: int = 0
+var ssirTrHead: int = 0
+var ssirTrK: [64]int
+var ssirTrI: [64]int
+var ssirTrT: [64]int
+func ssirTrace(i: int)
+    var dst: int = &ssirTraceBuf
+    var x: int = i
+    var k: int = 0
+    if x == 0
+        poke8(dst, 48)
+        k = 1
+    else
+        var tmp: [16]int
+        var t: int = 0
+        while x > 0 && t < 15
+            tmp[t] = 48 + (x % 10)
+            x = x / 10
+            t = t + 1
+        end
+        while t > 0
+            t = t - 1
+            poke8(dst + k, tmp[t])
+            k = k + 1
+        end
+    end
+    poke8(dst + k, 32)
+    k = k + 1
+    var nm: int = ssirFnName[i]
+    if nm != 0
+        var p: int = cgStrPtr(nm)
+        var l: int = cgStrLen(nm)
+        var c: int = 0
+        while c < l && k < 500
+            poke8(dst + k, peek8(p + c))
+            k = k + 1
+            c = c + 1
+        end
+    end
+    poke8(dst + k, 10)
+    k = k + 1
+    poke8(dst + k, 0)
+    zWriteFile("/tmp/opencode/irtrace.txt", dst, k)
+end
+
+func ssirTraceN(kind: int, id: int)
+    var dst: int = &ssirTraceBuf
+    var k: int = 0
+    poke8(dst, kind)
+    k = 1
+    poke8(dst + k, 32)
+    k = k + 1
+    var vals: [2]int
+    vals[0] = id
+    vals[1] = cgTag(id)
+    var vi: int = 0
+    while vi < 2
+        var x: int = vals[vi]
+        var neg: int = 0
+        if x < 0
+            neg = 1
+            x = 0 - x
+        end
+        var tmp: [16]int
+        var t: int = 0
+        if x == 0
+            tmp[0] = 48
+            t = 1
+        else
+            while x > 0 && t < 15
+                tmp[t] = 48 + (x % 10)
+                x = x / 10
+                t = t + 1
+            end
+        end
+        if neg == 1
+            poke8(dst + k, 45)
+            k = k + 1
+        end
+        while t > 0
+            t = t - 1
+            poke8(dst + k, tmp[t])
+            k = k + 1
+        end
+        poke8(dst + k, 32)
+        k = k + 1
+        vi = vi + 1
+    end
+    poke8(dst + k, 10)
+    k = k + 1
+    poke8(dst + k, 0)
+    ssirTrCnt = ssirTrCnt + 1
+    ssirTrHead = (ssirTrHead + 1) % 64
+    ssirTrK[ssirTrHead] = kind
+    ssirTrI[ssirTrHead] = id
+    ssirTrT[ssirTrHead] = cgTag(id)
+    if ssirTrCnt % 500 == 0
+        var p2: int = &ssirTraceBuf
+        var n2: int = 0
+        var ci: int = 0
+        while ci < 64
+            var idx: int = (ssirTrHead + 1 + ci) % 64
+            poke8(p2 + n2, ssirTrK[idx])
+            n2 = n2 + 1
+            poke8(p2 + n2, 32)
+            n2 = n2 + 1
+            var v: int = ssirTrI[idx]
+            var tmp2: [16]int
+            var t2: int = 0
+            if v == 0
+                tmp2[0] = 48
+                t2 = 1
+            else
+                while v > 0 && t2 < 15
+                    tmp2[t2] = 48 + (v % 10)
+                    v = v / 10
+                    t2 = t2 + 1
+                end
+            end
+            while t2 > 0
+                t2 = t2 - 1
+                poke8(p2 + n2, tmp2[t2])
+                n2 = n2 + 1
+            end
+            poke8(p2 + n2, 84)
+            n2 = n2 + 1
+            poke8(p2 + n2, 32)
+            n2 = n2 + 1
+            var v2: int = ssirTrT[idx]
+            var tmp3: [16]int
+            var t3: int = 0
+            if v2 == 0
+                tmp3[0] = 48
+                t3 = 1
+            else
+                while v2 > 0 && t3 < 15
+                    tmp3[t3] = 48 + (v2 % 10)
+                    v2 = v2 / 10
+                    t3 = t3 + 1
+                end
+            end
+            while t3 > 0
+                t3 = t3 - 1
+                poke8(p2 + n2, tmp3[t3])
+                n2 = n2 + 1
+            end
+            poke8(p2 + n2, 10)
+            n2 = n2 + 1
+            ci = ci + 1
+        end
+        poke8(p2 + n2, 0)
+        zWriteFile("/tmp/opencode/irtrace2.txt", p2, n2)
+    end
+end
+
 func ssirBuild() -> int
     ssirReset()
     ssirCollectFuncs()
     if ssirHasErr() != 0
         return 1
     end
+    ssirTrace(0)
     var i: int = 0
     while i < ssirFnN
+        ssirTrace(i)
         if ssirFnExtern[i] == 0
             if ssirLowerFunc(i) != 0
                 return 1
@@ -2452,15 +4188,33 @@ func ssirBuild() -> int
         end
         i = i + 1
     end
+    eprintln("LOWER-DONE")
     i = 0
     while i < ssirFnN
         if ssirFnEmit[i] == 1
+            eprintln("SSA-ENTER")
             if ssirSsaFunc(i) != 0
                 return 1
             end
+            eprintln("SSA-EXIT")
         end
         i = i + 1
     end
+    eprintln("ALL-SSA-DONE")
+    # TEMP-DUMP: IR диагностика зависшего zQemuMark (удалить после отладки)
+    eprintln("DUMP-ENTER")
+    var dri: int = 0
+    while dri < ssirFnN
+        if ssirFnEmit[dri] == 1
+            if cgStrIs(ssirFnName[dri], "zQemuMark") == 1
+                eprintln("DUMP-MATCH")
+                ssirDumpFunc(dri)
+                eprintln("DUMP-FUNC-DONE")
+            end
+        end
+        dri = dri + 1
+    end
+    eprintln("DUMP-EXIT")
     return 0
 end
 
